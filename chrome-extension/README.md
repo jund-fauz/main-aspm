@@ -22,7 +22,7 @@ script editor (open the file, pick the function, press Run, read the Execution l
 ## Notes
 
 - The app listens on `127.0.0.1:47821` and only accepts connections from Chrome extensions.
-  To change the port, edit `BRIDGE_PORT` in `aspm_bridge.py` and `PORT` in `background.js`.
+  To change the port, edit `PORT` in `src/bridge.rs` and in `background.js`.
 - "Reload the editor tab first" is on by default: an open editor shows old code after a Push,
   and pressing Run there would save that old code back over the push.
 - The extension relies on the editor's internal element IDs (`jsname`). If Google changes the

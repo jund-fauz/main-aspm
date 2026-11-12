@@ -1,7 +1,7 @@
 // ASPM Bridge: connects to the Apps Script Project Manager app on localhost and
 // runs Apps Script functions by driving the script.google.com editor UI.
 
-const PORT = 47821; // must match BRIDGE_PORT in aspm_bridge.py
+const PORT = 47821; // must match PORT in src/bridge.rs
 const EDITOR_URL = (id) => `https://script.google.com/home/projects/${id}/edit`;
 const SCRIPT_ID_IN_URL = /script\.google\.com\/.*?(?:projects|d)\/([A-Za-z0-9_-]{30,})/;
 const RUN_TIMEOUT_MS = 7 * 60 * 1000; // Apps Script stops executions after 6 minutes
