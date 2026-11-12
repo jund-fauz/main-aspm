@@ -8,7 +8,10 @@ import re
 import glob
 import shutil
 import stat
+import uuid
 from datetime import datetime
+
+from aspm_bridge import BridgeServer, BRIDGE_PORT
 
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".clasp_automator_config.json")
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".clasp_automator_settings.json")
@@ -74,6 +77,37 @@ def list_scripts():
     except ValueError:
         raise RuntimeError((process.stderr or process.stdout).strip() or "clasp list returned no data")
 
+def list_local_functions(folder):
+    """Top-level functions in a cloned project, as {name: file without extension}.
+    Names ending in '_' are private in Apps Script and can't be run from the editor."""
+    functions = {}
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith('.') and d != 'node_modules']
+        for file in sorted(files):
+            if not file.endswith(('.js', '.gs', '.ts')) or file.endswith('.d.ts'):
+                continue
+            path = os.path.join(root, file)
+            try:
+                with open(path, encoding='utf-8', errors='replace') as f:
+                    text = f.read()
+            except OSError:
+                continue
+            rel = os.path.splitext(os.path.relpath(path, folder))[0].replace('\\', '/')
+            for name in re.findall(r'^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(', text, re.MULTILINE):
+                if not name.endswith('_'):
+                    functions.setdefault(name, rel)
+    return functions
+
+RUN_STATUS_TEXT = {
+    "no_tab": "the project isn't open in Chrome",
+    "busy": "another function is still running in that tab",
+    "editor_not_loaded": "the editor didn't load",
+    "function_not_found": "function not found in the editor",
+    "timeout": "no result after 7 minutes",
+    "error": "error",
+    "finished": "finished, but completion wasn't confirmed by the log",
+}
+
 def normalize_entry(entry):
     return os.path.normcase(os.path.normpath(entry.strip()))
 
@@ -131,15 +165,28 @@ class ClaspAutomator:
     def __init__(self, root):
         self.root = root
         self.root.title("Apex Clasp Automator Pro")
-        self.root.geometry("860x600")
-        
+        self.root.geometry("920x600")
+
         self.projects = self.load_config()
         self.preserved = self.load_preserved()
         self.check_vars = {}
         self.select_all_var = tk.BooleanVar(value=False)
+        self.pending_runs = {}  # request id -> (label, client id)
 
         # Main Layout
         self.setup_ui()
+
+        # Local server for the ASPM Bridge Chrome extension
+        self.bridge = BridgeServer(
+            on_message=lambda client, msg: self.root.after(0, lambda: self.handle_bridge_message(client, msg)),
+            on_clients_changed=lambda clients: self.root.after(0, lambda: self.on_bridge_clients(clients)),
+        )
+        try:
+            self.bridge.start()
+        except OSError as e:
+            self.bridge = None
+            self.bridge_label.config(text=f"Chrome bridge off (port {BRIDGE_PORT} busy)", fg="#e74c3c")
+            self.log(f"Could not start Chrome bridge on port {BRIDGE_PORT}: {e}")
 
     def load_config(self):
         # ... (unchanged)
@@ -222,6 +269,8 @@ class ClaspAutomator:
 
         tk.Button(ctrl_frame, text="Add Project", command=self.show_add_window, bg="#3498db", fg="white").pack(side=tk.LEFT, padx=5)
         tk.Button(ctrl_frame, text="Settings", command=self.show_settings_window).pack(side=tk.LEFT, padx=5)
+        self.bridge_label = tk.Label(ctrl_frame, text="Chrome: not connected", fg="grey", font=("Arial", 9))
+        self.bridge_label.pack(side=tk.LEFT, padx=10)
         tk.Button(ctrl_frame, text="Clone Ulang", command=self.start_process, bg="#2ecc71", fg="white", font=("bold")).pack(side=tk.RIGHT, padx=5)
 
         # Log Area
@@ -265,6 +314,7 @@ class ClaspAutomator:
             
             # side=RIGHT packs right-to-left, so WebStorm ends up to the right of Edit
             tk.Button(f, text="WebStorm", command=lambda idx=i: self.open_in_webstorm(idx), bg="#087cfa", fg="white", width=9).pack(side=tk.RIGHT, padx=2)
+            tk.Button(f, text="Run", command=lambda idx=i: self.show_run_window(idx), bg="#8e44ad", fg="white", width=5).pack(side=tk.RIGHT, padx=2)
             tk.Button(f, text="Push", command=lambda idx=i: self.start_push(idx), bg="#f39c12", fg="white", width=5).pack(side=tk.RIGHT, padx=2)
             tk.Button(f, text="Edit", command=lambda idx=i: self.show_edit_window(idx), width=5).pack(side=tk.RIGHT, padx=2)
             tk.Button(f, text="Del", command=lambda idx=i: self.delete_project(idx), bg="#e74c3c", fg="white", width=5).pack(side=tk.RIGHT, padx=2)
@@ -617,6 +667,115 @@ class ClaspAutomator:
             self.log(f"SUCCESS: {name} pushed.")
         else:
             self.log(f"FAILED: {name} push failed. Check log above.")
+
+    def show_run_window(self, index):
+        proj = self.projects[index]
+        path = os.path.normpath(proj['path'])
+        functions = list_local_functions(path) if os.path.isdir(path) else {}
+
+        win = tk.Toplevel(self.root)
+        win.title(f"Run Function - {format_name_from_path(path)}")
+        win.geometry("440x190")
+        win.grab_set()
+
+        tk.Label(win, text="Function:").grid(row=0, column=0, padx=10, pady=(15, 2), sticky="e")
+        fn_var = tk.StringVar(value=next(iter(functions), ""))
+        combo = ttk.Combobox(win, textvariable=fn_var, values=list(functions), width=38)
+        combo.grid(row=0, column=1, padx=10, pady=(15, 2), sticky="w")
+        combo.focus_set()
+
+        file_label = tk.Label(win, fg="grey", font=("Arial", 8))
+        file_label.grid(row=1, column=1, padx=10, sticky="w")
+
+        def show_file(*_):
+            file = functions.get(fn_var.get().strip())
+            file_label.config(text=f"in {file}.gs" if file else "Not in the local clone: the extension will search every file")
+
+        fn_var.trace_add("write", show_file)
+        show_file()
+
+        reload_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(win, text="Reload the editor tab first (picks up pushed code)",
+                       variable=reload_var).grid(row=2, column=0, columnspan=2, padx=10, pady=(10, 0), sticky="w")
+
+        def run():
+            name = fn_var.get().strip()
+            if not re.fullmatch(r'[A-Za-z_$][\w$]*', name):
+                messagebox.showerror("Error", "Enter a function name", parent=win)
+                return
+            if self.run_function(proj, name, functions.get(name), reload_var.get(), parent=win):
+                win.destroy()
+
+        combo.bind("<Return>", lambda e: run())
+        tk.Button(win, text="Run in Chrome", command=run, bg="#8e44ad", fg="white").grid(row=3, column=1, padx=10, pady=15, sticky="e")
+
+    def run_function(self, proj, name, file_hint, reload, parent=None):
+        client = self.bridge.pick_client(proj['id']) if self.bridge else None
+        if client is None:
+            messagebox.showerror("Chrome Not Connected",
+                                 "No Chrome with the ASPM Bridge extension is connected.\n\n"
+                                 "Load the chrome-extension folder in chrome://extensions (Developer mode > Load unpacked) "
+                                 "and keep Chrome open.", parent=parent)
+            return False
+
+        request_id = uuid.uuid4().hex[:8]
+        label = f"{format_name_from_path(proj['path'])} > {name}()"
+        try:
+            client.send({"type": "run", "id": request_id, "scriptId": proj['id'], "functionName": name,
+                         "fileHint": file_hint or "", "reload": reload})
+        except OSError as e:
+            messagebox.showerror("Chrome Bridge Error", str(e), parent=parent)
+            return False
+
+        self.pending_runs[request_id] = (label, client.id)
+        where = "in its open tab" if proj['id'] in client.script_ids else "(opening the editor tab)"
+        self.log(f"\n> Running {label} in Chrome {where}...")
+        return True
+
+    def on_bridge_clients(self, clients):
+        if clients:
+            self.bridge_label.config(text=f"Chrome: connected ({len(clients)})", fg="#27ae60")
+        else:
+            self.bridge_label.config(text="Chrome: not connected", fg="grey")
+        # Runs sent to a Chrome that went away will never report back
+        alive = {c.id for c in clients}
+        for request_id, (label, client_id) in list(self.pending_runs.items()):
+            if client_id not in alive:
+                del self.pending_runs[request_id]
+                self.log(f"FAILED: {label}: Chrome disconnected before reporting a result.")
+
+    def handle_bridge_message(self, client, msg):
+        entry = self.pending_runs.get(msg.get('id'))
+        if not entry:
+            return
+        label = entry[0]
+
+        if msg.get('type') == 'progress':
+            stage = msg.get('stage')
+            if stage == 'needs_attention':
+                detail = msg.get('message') or "A dialog is waiting in the editor."
+                self.log(f"[{label}] Waiting for your confirmation in Chrome: {detail}")
+                self.root.bell()
+                messagebox.showwarning("Confirm in Chrome",
+                                       f"{label} needs your confirmation in Chrome "
+                                       f"(e.g. authorizing the script).\n\n{detail}\n\n"
+                                       "The run continues once you confirm there.", parent=self.root)
+            else:
+                text = {"tab_opened": "Opened the editor tab", "reloading": "Reloading the editor tab",
+                        "selecting": "Selecting the function", "started": "Execution started"}.get(stage, stage)
+                self.log(f"[{label}] {text}")
+
+        elif msg.get('type') == 'result':
+            del self.pending_runs[msg['id']]
+            for row in msg.get('logs') or []:
+                self.log(f"    {row.get('time', '')}  {row.get('level', '')}  {row.get('message', '')}")
+            status = msg.get('status')
+            if status == 'completed':
+                self.log(f"SUCCESS: {label} completed.")
+            else:
+                reason = RUN_STATUS_TEXT.get(status, status)
+                detail = f" - {msg['message']}" if msg.get('message') else ""
+                self.log(f"FAILED: {label}: {reason}{detail}")
 
     def log(self, message):
         timestamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
