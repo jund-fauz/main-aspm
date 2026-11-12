@@ -2,3 +2,4 @@ target/
 dist/
 .tools/
 __pycache__/
+aspm-chrome-extension.zip

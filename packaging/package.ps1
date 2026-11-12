@@ -1,18 +1,22 @@
-# Builds ASPM and packs it into a self-signed MSIX for local install (same flow as Lirih).
+# Builds ASPM and packs it into an MSIX (same flow as Lirih).
 #
-#   .\packaging\package.ps1            -> dist\ASPM_<version>_x64.msix (signed with a test cert)
-#   first time only, PowerShell as Administrator:
-#     Import-Certificate -FilePath dist\ASPMTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
-#   then double-click the .msix
+#   Store upload (unsigned; the Store signs it) -> dist\ASPM_<version>_x64.msix
+#     .\packaging\package.ps1
+#     (identity defaults below come from Partner Center > ASPM > Product identity)
 #
-#   -NoSign      leave the package unsigned
+#   Local test install (self-signed):
+#     .\packaging\package.ps1 -Sign
+#     then once, as admin: Import-Certificate -FilePath dist\ASPMTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+#     and double-click dist\ASPM_<version>_x64_test.msix
+#
 #   -SkipBuild   reuse target\release\aspm.exe
 param(
     [string]$IdentityName = "JundFauz.ASPM",
-    [string]$Publisher = "CN=JundFauz",
+    # Store identity from Partner Center > ASPM > Product identity
+    [string]$Publisher = "CN=ED3365CF-85D9-4F71-B6D8-7B30D30F92F0",
     [string]$PublisherDisplayName = "JundFauz",
     [string]$Version = "",
-    [switch]$NoSign,
+    [switch]$Sign,
     [switch]$SkipBuild
 )
 $ErrorActionPreference = "Stop"
@@ -85,12 +89,13 @@ if ($LASTEXITCODE -ne 0) { throw "makepri failed" }
 Remove-Item $PriCfg
 
 # --- pack ---
-$Msix = Join-Path $Dist "ASPM_${Version}_x64.msix"
+# Unsigned = Store upload; signed = local test build
+$Msix = Join-Path $Dist $(if ($Sign) { "ASPM_${Version}_x64_test.msix" } else { "ASPM_${Version}_x64.msix" })
 & $MakeAppx pack /d $Layout /p $Msix /o | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed" }
 
-# --- self-signed signature for local install ---
-if (-not $NoSign) {
+# --- optional self-signed signature for local testing (subject must equal the Publisher) ---
+if ($Sign) {
     $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $Publisher -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } | Select-Object -First 1
     if (-not $cert) {
         $cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher -KeyUsage DigitalSignature -FriendlyName "ASPM test signing" `

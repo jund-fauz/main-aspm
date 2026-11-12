@@ -30,12 +30,18 @@ cargo test live_clone -- --ignored --nocapture  # real clasp list/versions/clone
 ## MSIX
 
 ```
+# Store upload (unsigned; the Store signs it) -> dist\ASPM_<version>_x64.msix
 .\packaging\package.ps1
+
+# Local test install (self-signed) -> dist\ASPM_<version>_x64_test.msix
+.\packaging\package.ps1 -Sign
 #   first time only, PowerShell as Administrator:
 #   Import-Certificate -FilePath dist\ASPMTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
-#   then double-click dist\ASPM_<version>_x64.msix
 ```
 
-The script builds the release exe, downloads `Microsoft.Windows.SDK.BuildTools` (makeappx/makepri/signtool)
-into `.tools\` on first run, and signs with a self-signed `CN=JundFauz` certificate.
-Icons are regenerated with `packaging\make-icons.ps1`.
+Package identity defaults come from Partner Center (**Apps and games → ASPM → Product identity**):
+`JundFauz.ASPM` / `CN=ED3365CF-85D9-4F71-B6D8-7B30D30F92F0` / `JundFauz`
+(Store ID `9P116KDPH87J`, PFN `JundFauz.ASPM_xaz89ks5nhb3m`).
+
+The script builds the release exe and downloads `Microsoft.Windows.SDK.BuildTools` (makeappx/makepri/signtool)
+into `.tools\` on first run. Icons are regenerated with `packaging\make-icons.ps1`.
