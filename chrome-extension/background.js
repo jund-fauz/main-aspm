@@ -21,8 +21,22 @@ function setBadge(connected) {
   chrome.action.setBadgeBackgroundColor({ color: '#2ecc71' });
 }
 
-function connect() {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+let probing = false;
+
+async function connect() {
+  if (probing || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) return;
+  // Chrome lists every failed WebSocket on chrome://extensions as an error, so first
+  // check with a plain request (a failed fetch can be caught quietly) that the app is up.
+  probing = true;
+  try {
+    await fetch(`http://127.0.0.1:${PORT}/`, { mode: 'no-cors', cache: 'no-store' });
+  } catch {
+    setTimeout(connect, 3000); // the alarm below takes over if the worker goes to sleep
+    return;
+  } finally {
+    probing = false;
+  }
+
   const sock = new WebSocket(`ws://127.0.0.1:${PORT}`);
   ws = sock;
   sock.onopen = async () => {

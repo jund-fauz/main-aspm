@@ -153,8 +153,11 @@ class BridgeServer:
         # extension (not any website open in the browser) can talk to the app.
         origin = headers.get("origin", "")
         key = headers.get("sec-websocket-key")
-        if (not lines[0].startswith("GET ") or headers.get("upgrade", "").lower() != "websocket"
-                or not key or not origin.startswith("chrome-extension://")):
+        if lines[0].startswith("GET ") and headers.get("upgrade", "").lower() != "websocket":
+            # Plain request: the extension checks the app is running before opening the socket
+            sock.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return False
+        if not lines[0].startswith("GET ") or not key or not origin.startswith("chrome-extension://"):
             sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             return False
 
