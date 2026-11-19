@@ -40,6 +40,68 @@ pub fn clean_text(text: &str) -> String {
     text.chars().filter(|c| c.is_ascii() && *c != '\r').collect::<String>().trim().to_string()
 }
 
+/// A question clasp would ask in a terminal (or a fix it needs from the user) during `clasp push`.
+///
+/// clasp only prompts when stdout is a TTY. ASPM pipes stdout, so clasp silently takes the
+/// default answer (e.g. "No" -> "Skipping push."). We recognise that outcome in the output,
+/// ask the user in the UI, and re-run clasp with the matching answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushPrompt {
+    /// "Manifest file has been updated. Do you want to push and overwrite? (y/N)" -> `clasp push --force`
+    ManifestOverwrite,
+    /// No/expired credentials -> `clasp login`, then push again
+    Login,
+    /// "User has not enabled the Apps Script API" -> open the user settings page, then push again
+    EnableApi,
+}
+
+pub const APPS_SCRIPT_SETTINGS_URL: &str = "https://script.google.com/home/usersettings";
+
+impl PushPrompt {
+    /// Looks for a known prompt in the combined stdout+stderr of a `clasp push`.
+    pub fn detect(output: &str) -> Option<Self> {
+        let text = output.to_lowercase();
+        if text.contains("manifest file has been updated") || text.contains("skipping push") {
+            Some(Self::ManifestOverwrite)
+        } else if text.contains("has not enabled the apps script api") || text.contains("script.google.com/home/usersettings") {
+            Some(Self::EnableApi)
+        } else if [
+            "no credentials found",
+            "invalid_grant",
+            "invalid authentication credentials",
+            "unauthenticated",
+            "login required",
+            "clasp login",
+            "token has been expired or revoked",
+        ]
+        .iter()
+        .any(|p| text.contains(p))
+        {
+            Some(Self::Login)
+        } else {
+            None
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::ManifestOverwrite => "Manifest Updated",
+            Self::Login => "clasp Login Required",
+            Self::EnableApi => "Apps Script API Disabled",
+        }
+    }
+
+    pub fn question(self) -> &'static str {
+        match self {
+            Self::ManifestOverwrite => "Manifest file (appsscript.json) has been updated.\nDo you want to push and overwrite?",
+            Self::Login => "clasp is not logged in, or its login has expired.\nLog in now? A browser window opens for Google sign-in, then the push is retried.",
+            Self::EnableApi => {
+                "The Apps Script API is turned off for your account.\nOpen the settings page, switch \"Google Apps Script API\" on, then retry the push."
+            }
+        }
+    }
+}
+
 /// The standalone Apps Script projects in your Drive (clasp uses the Drive API).
 pub fn list_scripts() -> Result<Vec<Script>, String> {
     let out = run("clasp list --json --noShorten", None).map_err(|e| e.to_string())?;
@@ -72,4 +134,26 @@ pub fn versions(script_id: &str) -> Versions {
     let mut list = vec!["latest".to_string()];
     list.extend(numbers.iter().map(|n| n.to_string()));
     Versions { list, descriptions }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PushPrompt;
+
+    #[test]
+    fn detects_push_prompts() {
+        assert_eq!(PushPrompt::detect("Skipping push."), Some(PushPrompt::ManifestOverwrite));
+        assert_eq!(
+            PushPrompt::detect("? Manifest file has been updated. Do you want to push and overwrite? (y/N)"),
+            Some(PushPrompt::ManifestOverwrite)
+        );
+        assert_eq!(PushPrompt::detect("Error: No credentials found."), Some(PushPrompt::Login));
+        assert_eq!(PushPrompt::detect("invalid_grant"), Some(PushPrompt::Login));
+        assert_eq!(
+            PushPrompt::detect("User has not enabled the Apps Script API. Enable it by visiting https://script.google.com/home/usersettings"),
+            Some(PushPrompt::EnableApi)
+        );
+        assert_eq!(PushPrompt::detect("Pushed 3 files at 13:16:44."), None);
+        assert_eq!(PushPrompt::detect("Script is already up to date."), None);
+    }
 }

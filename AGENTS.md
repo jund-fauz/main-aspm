@@ -1,0 +1,106 @@
+# AGENTS.md — Panduan untuk AI Coding Agent
+
+> File ini dibaca otomatis oleh coding agent (Claude Code, Codex, Cursor, dsb.).
+> Bahasa: Indonesia; istilah teknis dan nama file/perintah tetap dalam bahasa Inggris.
+
+## Ringkasan Project
+
+**ASPM — Apps Script Project Manager** adalah aplikasi desktop Windows (GUI) untuk
+clone, push, dan run project Google Apps Script menggunakan
+[clasp](https://github.com/google/clasp).
+
+- **Tech stack**: Rust (edition 2024) + [egui](https://github.com/emilk/egui) via
+  `eframe` (renderer `glow`), single-instance native Windows.
+- **UI**: murni Rust/egui, tidak ada HTML/webview di sisi app.
+- **Integrasi Chrome**: fitur **Run** berjalan lewat
+  [ASPM Bridge extension](chrome-extension/README.md) (WebSocket `tungstenite`).
+
+Fitur utama per project:
+- **Clone Ulang** (tombol per baris project) — re-clone project itu, mempertahankan file yang
+  tercantum di **Settings** (default `.idea`, `.gitignore`, `global.d.ts`,
+  `index.d.ts`, `tsconfig.json`).
+- **Add Project** — by script ID, editor URL, atau judul (pencarian judul hanya
+  untuk standalone scripts).
+- Per project: **Clone Ulang**, **Del**, **Edit**, **Push** (`clasp push`), **Run**, **WebStorm**.
+
+## Struktur Source
+
+- `src/main.rs` — entry point + setup `eframe`.
+- `src/app.rs` — UI utama dan state aplikasi.
+- `src/clasp.rs` — wrapper pemanggilan CLI `clasp`.
+- `src/config.rs` — baca/tulis config & settings.
+- `src/clean.rs` — logika Clone Ulang (mempertahankan file settings).
+- `src/bridge.rs` — server WebSocket untuk ASPM Bridge extension.
+- `src/single_instance.rs` — pencegahan instance ganda.
+- `src/util.rs` — util umum.
+- `chrome-extension/` — ekstensi Chrome (manifest, popup, background).
+- `packaging/` — script & asset MSIX (`package.ps1`, `make-icons.ps1`,
+  `AppxManifest.template.xml`, `Assets/`).
+
+## Build & Test
+
+```
+cargo build --release
+cargo test                                      # unit + bridge tests
+cargo test live_clone -- --ignored --nocapture  # real clasp list/versions/clone
+```
+
+> Perhatikan: test integrasi `live_clone` di-ignore dan hanya dijalankan manual
+> karena butuh `clasp` yang sudah login dan akses jaringan.
+
+## Toolchain (PENTING — tidak standar)
+
+- **Rust GNU target** (bukan MSVC default). `rust-toolchain.toml` sudah memilih
+  GNU toolchain — **jangan ubah ke MSVC** tanpa alasan jelas.
+- Butuh MinGW `dlltool` di PATH. Toolchain sama dengan project "Lirih":
+  `winget install BrechtSanders.WinLibs.POSIX.UCRT`.
+  `dlltool` ada di `%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin`.
+
+## Runtime Dependencies (bukan bagian dari build)
+
+- Node.js dengan clasp ter-install global dan sudah login:
+  ```
+  npm i -g @google/clasp
+  clasp login
+  ```
+- Fitur **Run** butuh ASPM Bridge extension terpasang di Chrome.
+
+## Config & State
+
+Data project dan settings disimpan di (bukan di dalam repo):
+- `%USERPROFILE%\.clasp_automator_config.json`
+- `%USERPROFILE%\.clasp_automator_settings.json`
+
+Jangan ubah format JSON ini tanpa migrasi, karena memengaruhi kompatibilitas data
+pengguna yang sudah ada.
+
+## Packaging (MSIX untuk Microsoft Store)
+
+```
+# Upload ke Store (unsigned; Store yang menandatangani) -> dist\ASPM_<version>_x64.msix
+.\packaging\package.ps1
+
+# Test install lokal (self-signed) -> dist\ASPM_<version>_x64_test.msix
+.\packaging\package.ps1 -Sign
+#   pertama kali saja, PowerShell sebagai Administrator:
+#   Import-Certificate -FilePath dist\ASPMTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+```
+
+Identity package default dari Partner Center:
+`JundFauz.ASPM` / `CN=ED3365CF-85D9-4F71-B6D8-7B30D30F92F0` / `JundFauz`
+(Store ID `9P116KDPH87J`, PFN `JundFauz.ASPM_xaz89ks5nhb3m`).
+
+`package.ps1` membangun release exe dan mengunduh `Microsoft.Windows.SDK.BuildTools`
+(makeappx/makepri/signtool) ke `.tools\` saat pertama dijalankan. Icon diregenerasi
+dengan `packaging\make-icons.ps1`.
+
+## Konvensi & Catatan Penting
+
+- **Jangan sentuh `target/`, `dist/`, `.tools/`, dan `__pycache__/`** — hasil build
+  dan tooling yang diunduh.
+- Saat menambah/mengubah fitur, **bump version di `Cargo.toml`** dan update
+  `CHANGELOG.md` (jika ada).
+- Fitur yang menambah/mengubah file yang dipertahankan saat Clone Ulang harus
+  tetap konsisten dengan daftar default di **Settings**.
+- `aspm.rc` + `build.rs` + `embed-resource` dipakai untuk embed ikon & metadata
+  Windows ke exe — jangan hapus tanpa memahami efeknya ke branding.

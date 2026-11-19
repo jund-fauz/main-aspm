@@ -80,6 +80,12 @@ impl Bridge {
         Some(Target { client_id: best.id, has_tab: best.script_ids.contains(script_id), outbox: best.outbox.clone() })
     }
 
+    /// Sends to every connected Chrome; returns how many accepted it.
+    pub fn broadcast(&self, msg: &Value) -> usize {
+        let text = msg.to_string();
+        self.clients.lock().unwrap().iter().filter(|c| c.outbox.send(text.clone()).is_ok()).count()
+    }
+
     fn client_ids(&self) -> Vec<u64> {
         self.clients.lock().unwrap().iter().map(|c| c.id).collect()
     }
@@ -302,6 +308,19 @@ mod tests {
         let got: Value = serde_json::from_str(a.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(got["id"], "r1");
         assert_eq!(got["functionName"].as_str().unwrap().chars().count(), 100);
+
+        // Broadcast reaches every Chrome
+        assert_eq!(bridge.broadcast(&json!({"type": "refresh", "scriptId": "S1"})), 2);
+        b.get_mut().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        for ws in [&mut a, &mut b] {
+            let got: Value = loop {
+                let v: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                if v["type"] != "ping" {
+                    break v;
+                }
+            };
+            assert_eq!(got["type"], "refresh");
+        }
 
         // Disconnect is noticed
         b.close(None).unwrap();

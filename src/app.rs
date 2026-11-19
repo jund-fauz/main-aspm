@@ -9,7 +9,7 @@ use eframe::egui::{
     ViewportCommand,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -25,7 +25,9 @@ const OK_GREEN: Color32 = Color32::from_rgb(0x27, 0xae, 0x60);
 enum AppEvent {
     Log(String),
     Message(String, String),
-    CloneFinished,
+    CloneFinished(String), // project path
+    Pushed { script_id: String },
+    PushPrompt(PushJob, clasp::PushPrompt),
     Fetched { generation: u64, title: String, versions: clasp::Versions },
     Searched { generation: u64, result: Result<Vec<Script>, String> },
 }
@@ -45,6 +47,7 @@ impl Notifier {
     fn log(&self, message: impl AsRef<str>) {
         self.send(AppEvent::Log(format!("{} {}\n", util::timestamp(), message.as_ref())));
     }
+    #[allow(dead_code)]
     fn message(&self, title: &str, body: impl Into<String>) {
         self.send(AppEvent::Message(title.into(), body.into()));
     }
@@ -73,10 +76,19 @@ struct RunDialog {
     reload: bool,
 }
 
+/// One `clasp push` request, kept so it can be re-run after the user answers a prompt.
+#[derive(Clone)]
+struct PushJob {
+    name: String,
+    path: PathBuf,
+    script_id: String,
+}
+
 #[derive(Clone, Copy)]
 enum RowAction {
     Delete(usize),
     Edit(usize),
+    Clone(usize),
     Push(usize),
     Run(usize),
     WebStorm(usize),
@@ -84,7 +96,8 @@ enum RowAction {
 
 pub struct AspmApp {
     projects: Vec<Project>,
-    checked: Vec<bool>,
+    // Multi-select clone is disabled for now; Clone Ulang is per project row.
+    // checked: Vec<bool>,
     preserved: Vec<String>,
     log: String,
     notifier: Notifier,
@@ -93,12 +106,13 @@ pub struct AspmApp {
     bridge_events: Receiver<BridgeEvent>,
     bridge_status: (String, Color32),
     pending_runs: HashMap<String, (String, u64)>, // request id -> (label, client id)
-    cloning: bool,
+    cloning: HashSet<String>, // paths of projects being re-cloned
     generation: u64,
     project_dialog: Option<ProjectDialog>,
     settings_dialog: Option<String>,
     run_dialog: Option<RunDialog>,
     delete_confirm: Option<usize>,
+    push_prompt: Option<(PushJob, clasp::PushPrompt)>,
     messages: VecDeque<(String, String)>,
 }
 
@@ -122,7 +136,7 @@ impl AspmApp {
 
         let projects = config::load_projects();
         let mut app = Self {
-            checked: vec![false; projects.len()],
+            // checked: vec![false; projects.len()],
             projects,
             preserved: config::load_preserved(),
             log: String::new(),
@@ -132,12 +146,13 @@ impl AspmApp {
             bridge_events,
             bridge_status: ("Chrome: not connected".into(), Color32::GRAY),
             pending_runs: HashMap::new(),
-            cloning: false,
+            cloning: HashSet::new(),
             generation: 0,
             project_dialog: None,
             settings_dialog: None,
             run_dialog: None,
             delete_confirm: None,
+            push_prompt: None,
             messages: VecDeque::new(),
         };
 
@@ -159,7 +174,11 @@ impl AspmApp {
             match event {
                 AppEvent::Log(line) => self.log.push_str(&line),
                 AppEvent::Message(title, body) => self.messages.push_back((title, body)),
-                AppEvent::CloneFinished => self.cloning = false,
+                AppEvent::CloneFinished(path) => {
+                    self.cloning.remove(&path);
+                }
+                AppEvent::Pushed { script_id } => self.refresh_editor_tabs(&script_id),
+                AppEvent::PushPrompt(job, prompt) => self.push_prompt = Some((job, prompt)),
                 AppEvent::Fetched { generation, title, versions } => self.on_fetched(generation, title, versions),
                 AppEvent::Searched { generation, result } => self.on_searched(generation, result),
             }
@@ -176,7 +195,7 @@ impl AspmApp {
         if let Err(e) = config::save_projects(&self.projects) {
             self.messages.push_back(("Error".into(), format!("Could not save the project list:\n{e}")));
         }
-        self.checked.resize(self.projects.len(), false);
+        // self.checked.resize(self.projects.len(), false);
     }
 
     // ---- main window --------------------------------------------------------------------------
@@ -191,15 +210,16 @@ impl AspmApp {
                 self.settings_dialog = Some(self.preserved.join("\n"));
             }
             ui.label(RichText::new(&self.bridge_status.0).color(self.bridge_status.1).size(12.5));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if self.cloning { "Cloning..." } else { "Clone Ulang" };
-                let button = egui::Button::new(RichText::new(label).color(Color32::WHITE).size(16.0))
-                    .fill(GREEN)
-                    .min_size(Vec2::new(120.0, 32.0));
-                if ui.add_enabled(!self.cloning, button).clicked() {
-                    self.start_clone();
-                }
-            });
+            // Multi-select clone, disabled for now (Clone Ulang is on each project row):
+            // ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            //     let label = if self.cloning { "Cloning..." } else { "Clone Ulang" };
+            //     let button = egui::Button::new(RichText::new(label).color(Color32::WHITE).size(16.0))
+            //         .fill(GREEN)
+            //         .min_size(Vec2::new(120.0, 32.0));
+            //     if ui.add_enabled(!self.cloning, button).clicked() {
+            //         self.start_clone();
+            //     }
+            // });
         });
         ui.add_space(6.0);
     }
@@ -208,23 +228,28 @@ impl AspmApp {
         ui.vertical_centered(|ui| ui.heading(RichText::new("Apps Script Project Manager").strong().size(20.0)));
         ui.add_space(4.0);
 
-        let mut all = !self.checked.is_empty() && self.checked.iter().all(|c| *c);
-        if ui.checkbox(&mut all, RichText::new("Select All").strong()).changed() {
-            self.checked.iter_mut().for_each(|c| *c = all);
-        }
+        // let mut all = !self.checked.is_empty() && self.checked.iter().all(|c| *c);
+        // if ui.checkbox(&mut all, RichText::new("Select All").strong()).changed() {
+        //     self.checked.iter_mut().for_each(|c| *c = all);
+        // }
 
         let mut action = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(RichText::new("Select Projects to Clone").weak());
+            // ui.label(RichText::new("Select Projects to Clone").weak());
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0; // rows sit tight against the borders
                 for (i, project) in self.projects.iter().enumerate() {
+                    if i > 0 {
+                        ui.add(egui::Separator::default().spacing(2.0)); // horizontal border between scripts
+                    }
                     let mut name = util::format_name_from_path(&project.path);
                     if project.version != "latest" {
                         name.push_str(&format!(" (v{})", project.version));
                     }
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.checked[i], name);
-                        let path_width = (ui.available_width() - 340.0).max(40.0);
+                        // ui.checkbox(&mut self.checked[i], name);
+                        ui.label(name);
+                        let path_width = (ui.available_width() - 450.0).max(40.0);
                         ui.allocate_ui(Vec2::new(path_width, 20.0), |ui| {
                             ui.add(egui::Label::new(RichText::new(format!("({})", project.path)).small().weak()).truncate());
                         });
@@ -245,6 +270,12 @@ impl AspmApp {
                             if colored_button(ui, "Del", RED, 50.0).clicked() {
                                 action = Some(RowAction::Delete(i));
                             }
+                            let cloning = self.cloning.contains(&project.path);
+                            let label = if cloning { "Cloning..." } else { "Clone Ulang" };
+                            let button = colored(label, GREEN).min_size(Vec2::new(100.0, 24.0));
+                            if ui.add_enabled(!cloning, button).clicked() {
+                                action = Some(RowAction::Clone(i));
+                            }
                         });
                     });
                 }
@@ -252,6 +283,7 @@ impl AspmApp {
         });
 
         match action {
+            Some(RowAction::Clone(i)) => self.start_clone(i),
             Some(RowAction::Delete(i)) => self.delete_confirm = Some(i),
             Some(RowAction::Edit(i)) => self.open_project_dialog(Some(i)),
             Some(RowAction::Push(i)) => self.start_push(i),
@@ -275,22 +307,37 @@ impl AspmApp {
 
     // ---- clone / push / webstorm ----------------------------------------------------------------
 
-    fn start_clone(&mut self) {
-        let selected: Vec<Project> =
-            self.projects.iter().zip(&self.checked).filter(|(_, c)| **c).map(|(p, _)| p.clone()).collect();
-        if selected.is_empty() {
-            self.messages.push_back(("Warning".into(), "No projects selected!".into()));
+    /// Clone Ulang for one project row.
+    fn start_clone(&mut self, index: usize) {
+        let project = self.projects[index].clone();
+        if !self.cloning.insert(project.path.clone()) {
             return;
         }
-        self.cloning = true;
         let preserved = self.preserved.clone();
         let n = self.notifier.clone();
         thread::spawn(move || {
-            clone_projects(&selected, &preserved, &n);
-            n.send(AppEvent::CloneFinished);
-            n.message("Done", "Selected projects processed!");
+            clone_projects(std::slice::from_ref(&project), &preserved, &n);
+            n.send(AppEvent::CloneFinished(project.path.clone()));
         });
     }
+
+    // Multi-select version, disabled together with the checkboxes:
+    // fn start_clone(&mut self) {
+    //     let selected: Vec<Project> =
+    //         self.projects.iter().zip(&self.checked).filter(|(_, c)| **c).map(|(p, _)| p.clone()).collect();
+    //     if selected.is_empty() {
+    //         self.messages.push_back(("Warning".into(), "No projects selected!".into()));
+    //         return;
+    //     }
+    //     self.cloning = true;
+    //     let preserved = self.preserved.clone();
+    //     let n = self.notifier.clone();
+    //     thread::spawn(move || {
+    //         clone_projects(&selected, &preserved, &n);
+    //         n.send(AppEvent::CloneFinished);
+    //         n.message("Done", "Selected projects processed!");
+    //     });
+    // }
 
     fn start_push(&mut self, index: usize) {
         let path = PathBuf::from(&self.projects[index].path);
@@ -302,16 +349,9 @@ impl AspmApp {
             ));
             return;
         }
-        let n = self.notifier.clone();
-        thread::spawn(move || {
-            let name = util::format_name_from_path(&path.to_string_lossy());
-            n.log(format!("\n> Pushing {name}..."));
-            if run_logged(&n, "clasp push", Some(&path)) {
-                n.log(format!("SUCCESS: {name} pushed."));
-            } else {
-                n.log(format!("FAILED: {name} push failed. Check log above."));
-            }
-        });
+        let name = util::format_name_from_path(&path.to_string_lossy());
+        let job = PushJob { name, path, script_id: self.projects[index].id.clone() };
+        spawn_push(self.notifier.clone(), job, false);
     }
 
     fn open_in_webstorm(&mut self, index: usize) {
@@ -776,7 +816,25 @@ impl AspmApp {
         }
     }
 
+    /// After a push, editor tabs still show the old code; ask every Chrome to reload them.
+    fn refresh_editor_tabs(&mut self, script_id: &str) {
+        if let Some(bridge) = &self.bridge {
+            bridge.broadcast(&json!({"type": "refresh", "scriptId": script_id}));
+        }
+    }
+
     fn on_bridge_message(&mut self, ctx: &egui::Context, msg: &Value) {
+        if msg["type"] == "refreshed" {
+            let count = msg["count"].as_u64().unwrap_or(0);
+            if count > 0 {
+                let script_id = msg["scriptId"].as_str().unwrap_or("");
+                let name = self.projects.iter().find(|p| p.id == script_id).map(|p| util::format_name_from_path(&p.path));
+                let name = name.unwrap_or_else(|| script_id.to_string());
+                let tabs = if count == 1 { "tab" } else { "tabs" };
+                self.notifier.log(format!("[{name}] Reloaded {count} editor {tabs} in Chrome"));
+            }
+            return;
+        }
         let id = msg["id"].as_str().unwrap_or("");
         let Some((label, _)) = self.pending_runs.get(id).cloned() else { return };
         let text = |key: &str| msg[key].as_str().unwrap_or("").to_string();
@@ -792,6 +850,11 @@ impl AspmApp {
                         format!("{label} needs your confirmation in Chrome (e.g. authorizing the script).\n\n{detail}\n\n\
                                  The run continues once you confirm there."),
                     ));
+                }
+                "needs_file" => {
+                    let detail = text("message");
+                    self.notifier.log(format!("[{label}] {detail}"));
+                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
                 }
                 stage => {
                     let text = match stage {
@@ -855,8 +918,67 @@ impl AspmApp {
             self.delete_confirm = None;
             if yes {
                 self.projects.remove(index);
-                self.checked.remove(index);
+                // self.checked.remove(index);
                 self.save_projects();
+            }
+        }
+    }
+
+    /// A clasp push prompt shown as a dialog; the answer is sent back by re-running clasp.
+    fn push_prompt_ui(&mut self, ctx: &egui::Context) {
+        let Some((job, prompt)) = &self.push_prompt else { return };
+        let prompt = *prompt;
+        // (primary button, its color, secondary button)
+        let (yes, yes_color, no) = match prompt {
+            clasp::PushPrompt::ManifestOverwrite => ("Push & Overwrite", ORANGE, "Skip Push"),
+            clasp::PushPrompt::Login => ("Login", BLUE, "Cancel"),
+            clasp::PushPrompt::EnableApi => ("Retry Push", ORANGE, "Cancel"),
+        };
+        let mut answer = None;
+        let response = Modal::new(Id::unique("push_prompt")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.heading(prompt.title());
+            ui.label(RichText::new(&job.name).strong());
+            ui.add_space(4.0);
+            ui.label(prompt.question());
+            if prompt == clasp::PushPrompt::EnableApi {
+                if ui.link(clasp::APPS_SCRIPT_SETTINGS_URL).clicked() {
+                    open_url(clasp::APPS_SCRIPT_SETTINGS_URL);
+                }
+            }
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(colored(yes, yes_color).min_size(Vec2::new(90.0, 24.0))).clicked() {
+                    answer = Some(true);
+                }
+                if ui.add(egui::Button::new(no).min_size(Vec2::new(70.0, 24.0))).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if response.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        let Some(yes) = answer else { return };
+        let (job, prompt) = self.push_prompt.take().unwrap();
+        let n = self.notifier.clone();
+        if !yes {
+            n.log(format!("Push of {} skipped by user.", job.name));
+            return;
+        }
+        match prompt {
+            clasp::PushPrompt::ManifestOverwrite => spawn_push(n, job, true),
+            clasp::PushPrompt::EnableApi => spawn_push(n, job, false),
+            clasp::PushPrompt::Login => {
+                thread::spawn(move || {
+                    n.log("> clasp login (finish the Google sign-in in your browser)...");
+                    if run_logged(&n, "clasp login", None) {
+                        n.log("Logged in. Retrying push...");
+                        push_blocking(&n, job, false);
+                    } else {
+                        n.log("FAILED: clasp login did not complete.");
+                    }
+                });
             }
         }
     }
@@ -893,6 +1015,7 @@ impl eframe::App for AspmApp {
         self.settings_dialog_ui(&ctx);
         self.run_dialog_ui(&ctx);
         self.delete_confirm_ui(&ctx);
+        self.push_prompt_ui(&ctx);
         self.message_ui(&ctx); // last, so messages sit on top of other dialogs
     }
 }
@@ -930,6 +1053,52 @@ fn rand_u32() -> u32 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
     h.finish() as u32
+}
+
+fn spawn_push(n: Notifier, job: PushJob, force: bool) {
+    thread::spawn(move || push_blocking(&n, job, force));
+}
+
+/// Runs `clasp push`; if clasp hit a prompt it can't ask without a terminal, hands it to the UI.
+fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
+    let name = &job.name;
+    n.log(format!("
+> Pushing {name}...{}", if force { " (--force)" } else { "" }));
+    let command = if force { "clasp push --force" } else { "clasp push" };
+    let (ok, output) = match clasp::run(command, Some(&job.path)) {
+        Ok(out) => {
+            let stdout = clasp::clean_text(&out.stdout);
+            let stderr = clasp::clean_text(&out.stderr);
+            for text in [&stdout, &stderr] {
+                if !text.is_empty() {
+                    n.log(text);
+                }
+            }
+            (out.success, format!("{stdout}
+{stderr}"))
+        }
+        Err(e) => {
+            n.log(format!("Process Exception: {e}"));
+            n.log(format!("FAILED: {name} push failed. Check log above."));
+            return;
+        }
+    };
+    // A prompt can't apply again once its answer was given (--force), so don't loop on it.
+    match clasp::PushPrompt::detect(&output).filter(|p| !(force && *p == clasp::PushPrompt::ManifestOverwrite)) {
+        Some(prompt) => {
+            n.log(format!("WAITING: {name} needs your answer ({}).", prompt.title()));
+            n.send(AppEvent::PushPrompt(job, prompt));
+        }
+        None if ok => {
+            n.log(format!("SUCCESS: {name} pushed."));
+            n.send(AppEvent::Pushed { script_id: job.script_id });
+        }
+        None => n.log(format!("FAILED: {name} push failed. Check log above.")),
+    }
+}
+
+fn open_url(url: &str) {
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
 }
 
 /// Runs a clasp command, logs its output, and reports success.

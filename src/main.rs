@@ -5,13 +5,17 @@ mod bridge;
 mod clasp;
 mod clean;
 mod config;
+mod single_instance;
 mod util;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    if !single_instance::check() {
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Apex Clasp Automator Pro")
+        .with_title(single_instance::WINDOW_TITLE)
         .with_inner_size([920.0, 640.0])
         .with_min_inner_size([760.0, 460.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon-256.png")) {

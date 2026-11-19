@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ASPM Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lets Apps Script Project Manager run Apps Script functions in your Chrome editor tabs.",
   "minimum_chrome_version": "120",
   "permissions": ["scripting", "alarms", "storage"],

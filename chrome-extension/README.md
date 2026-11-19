@@ -23,6 +23,10 @@ script editor (open the file, pick the function, press Run, read the Execution l
 
 - The app listens on `127.0.0.1:47821` and only accepts connections from Chrome extensions.
   To change the port, edit `PORT` in `src/bridge.rs` and in `background.js`.
+- After a successful **Push**, the app tells the extension to reload every open editor tab of
+  that project, so the editor shows the pushed code. Tabs in the middle of a run are skipped.
+- If the editor can't be switched to the file that defines the function, the tab is brought to
+  the front and the run waits up to 2 minutes for you to open that file yourself.
 - "Reload the editor tab first" is on by default: an open editor shows old code after a Push,
   and pressing Run there would save that old code back over the push.
 - The extension relies on the editor's internal element IDs (`jsname`). If Google changes the

@@ -48,6 +48,7 @@ async function connect() {
     try { msg = JSON.parse(event.data); } catch { return; }
     if (msg.type === 'ping') send({ type: 'pong' });
     if (msg.type === 'run') runRequest(msg);
+    if (msg.type === 'refresh') refreshTabs(msg.scriptId);
   };
   sock.onclose = () => {
     if (ws === sock) ws = null;
@@ -94,7 +95,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     connect();
     sendResponse({});
   } else if (msg.type === 'progress' && sender.tab) {
-    if (msg.stage === 'needs_attention') {
+    if (msg.stage === 'needs_attention' || msg.stage === 'needs_file') {
       // Bring the tab to the front so the user sees the permission dialog
       chrome.tabs.update(sender.tab.id, { active: true });
       chrome.windows.update(sender.tab.windowId, { focused: true, drawAttention: true });
@@ -102,6 +103,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     send(msg);
   }
 });
+
+// ---- reload editor tabs after a push --------------------------------------------
+
+async function scriptTabs(scriptId) {
+  return (await chrome.tabs.query({ url: 'https://script.google.com/*' }))
+    .filter((t) => (t.url || '').match(SCRIPT_ID_IN_URL)?.[1] === scriptId);
+}
+
+// Pushed code only shows up in an open editor after a reload. Tabs in the middle of
+// a run are left alone; runRequest reloads them itself before running.
+async function refreshTabs(scriptId) {
+  const tabs = (await scriptTabs(scriptId)).filter((t) => !busyTabs.has(t.id));
+  await Promise.all(tabs.map((t) => chrome.tabs.reload(t.id).catch(() => {})));
+  send({ type: 'refreshed', scriptId, count: tabs.length });
+}
 
 // ---- running a function -------------------------------------------------------
 
@@ -127,8 +143,7 @@ async function runRequest({ id, scriptId, functionName, fileHint, reload = true 
   const finish = (status, extra = {}) => send({ type: 'result', id, status, ...extra });
   let tabId = null;
   try {
-    const tabs = (await chrome.tabs.query({ url: 'https://script.google.com/*' }))
-      .filter((t) => (t.url || '').match(SCRIPT_ID_IN_URL)?.[1] === scriptId);
+    const tabs = await scriptTabs(scriptId);
     let tab = tabs.find((t) => !busyTabs.has(t.id));
     if (tabs.length && !tab) return finish('busy', { message: 'Another function is still running in that tab' });
 
@@ -204,7 +219,8 @@ async function runInEditor({ id, functionName, fileHint, timeoutMs }) {
   const isError = (row) => /error|kesalahan|galat/i.test(row.level);
   const dialogs = () => [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].filter(visible);
 
-  if (!(await waitFor(() => fileOptions().length && runButton() && fnList(), 45000))) {
+  // The function dropdown is missing while the open file has no functions, so don't wait for it
+  if (!(await waitFor(() => fileOptions().length && runButton(), 45000))) {
     return { status: 'editor_not_loaded', message: 'The Apps Script editor did not load. Is this Chrome signed in to the Google account that owns the script?' };
   }
 
@@ -214,17 +230,30 @@ async function runInEditor({ id, functionName, fileHint, timeoutMs }) {
   const isHint = (n) => n.replace(/\.gs$/, '') === fileHint;
   const order = [...gsFiles.filter(isHint), ...gsFiles.filter((n) => !isHint(n))];
   let found = false;
+  const hasFn = () => fnOptions().some((o) => o.getAttribute('data-value') === functionName);
+  // aria-selected stays false for every file until one is clicked after the page loads
+  const openFile = async (name) => {
+    const opt = () => fileOptions().find((o) => fileName(o) === name);
+    const selected = () => opt()?.getAttribute('aria-selected') === 'true';
+    if (!opt()) return false;
+    if (selected()) return true;
+    opt().scrollIntoView({ block: 'nearest' });
+    await sleep(100);
+    press(opt());
+    return !!(await waitFor(selected, 5000));
+  };
   for (const name of order) {
-    const opt = fileOptions().find((o) => fileName(o) === name);
-    if (!opt) continue;
-    if (opt.getAttribute('aria-selected') !== 'true') {
-      press(opt);
-      await waitFor(() => fileOptions().find((o) => fileName(o) === name)?.getAttribute('aria-selected') === 'true', 5000);
-    }
-    if (await waitFor(() => fnOptions().some((o) => o.getAttribute('data-value') === functionName), 2500)) {
+    if (!(await openFile(name))) continue;
+    if (await waitFor(hasFn, 2500)) {
       found = true;
       break;
     }
+  }
+  if (!found) {
+    // Last resort: let the user open the file; keep watching instead of giving up
+    const where = fileHint ? `${fileHint}.gs` : 'the file that defines it';
+    progress('needs_file', { message: `Could not open the file automatically. Open ${where} in the editor tab to run ${functionName}().` });
+    found = !!(await waitFor(hasFn, 120000, 500));
   }
   if (!found) {
     return { status: 'function_not_found', message: `"${functionName}" was not found in ${order.join(', ') || 'any .gs file'}` };
