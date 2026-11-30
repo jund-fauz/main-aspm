@@ -1,5 +1,6 @@
 //! Project list and settings, stored in the same JSON files the Python version used.
 
+use crate::clean::normalize_entry;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -99,12 +100,38 @@ impl Default for Settings {
     }
 }
 
+/// Splits embedded CR/LF newlines, trims entries, drops empties, and deduplicates by normalized path.
+pub fn sanitize_preserved<I, S>(raw: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut entries = Vec::new();
+    let mut seen = Vec::new();
+    for item in raw {
+        for part in item.as_ref().split(['\r', '\n']) {
+            let entry = part.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let key = normalize_entry(entry);
+            if !seen.contains(&key) {
+                seen.push(key);
+                entries.push(entry.to_string());
+            }
+        }
+    }
+    entries
+}
+
 /// App settings (preserved Clone Ulang paths and auto-archive policy); defaults when missing or unreadable.
 pub fn load_settings() -> Settings {
-    std::fs::read(settings_file())
+    let mut settings = std::fs::read(settings_file())
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.preserved = sanitize_preserved(&settings.preserved);
+    settings
 }
 
 pub fn save_settings(settings: &Settings) -> std::io::Result<()> {
@@ -169,5 +196,17 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         let parsed: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn sanitize_preserved_splits_cr_lf_and_deduplicates() {
+        let cleaned = sanitize_preserved([".idea\r.ua", " .UA \n tsconfig.json ", "", "\r\n.gitignore"]);
+        assert_eq!(cleaned, vec![".idea", ".ua", "tsconfig.json", ".gitignore"]);
+    }
+
+    #[test]
+    fn sanitize_preserved_treats_equivalent_paths_as_duplicates() {
+        let cleaned = sanitize_preserved(["docs/notes.txt", r".\Docs\notes.txt", "docs/notes.txt/"]);
+        assert_eq!(cleaned, vec!["docs/notes.txt"]);
     }
 }

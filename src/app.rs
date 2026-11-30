@@ -6,7 +6,7 @@ use crate::config::{
     Settings,
 };
 use crate::util::{self, DEFAULT_DIR, Script};
-use crate::{clasp, clean, single_instance};
+use crate::{clasp, claspignore, clean, single_instance};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -130,7 +130,9 @@ pub(crate) struct PushJob {
 }
 
 struct SettingsDialog {
-    preserved_text: String,
+    preserved: Vec<String>,
+    new_entry: String,
+    entry_error: Option<String>,
     auto_archive_enabled: bool,
     auto_archive_days: String,
     auto_delete_archived_enabled: bool,
@@ -186,7 +188,9 @@ pub(crate) enum Msg {
     SearchMatchClosed(ContentDialogResult),
 
     // Settings dialog
-    SettingsPreservedChanged(String),
+    SettingsEntryChanged(String),
+    SettingsEntryAdd,
+    SettingsEntryRemove(String),
     SettingsAutoArchiveToggled(bool),
     SettingsAutoArchiveDaysChanged(String),
     SettingsAutoDeleteToggled(bool),
@@ -326,7 +330,9 @@ impl Component for AspmApp {
             Msg::OpenAddProject => self.open_project_dialog(None),
             Msg::OpenSettings => {
                 self.settings_dialog = Some(SettingsDialog {
-                    preserved_text: self.settings.preserved.join("\n"),
+                    preserved: self.settings.preserved.clone(),
+                    new_entry: String::new(),
+                    entry_error: None,
                     auto_archive_enabled: self.settings.auto_archive_enabled,
                     auto_archive_days: self.settings.auto_archive_days.max(1).to_string(),
                     auto_delete_archived_enabled: self.settings.auto_delete_archived_enabled,
@@ -448,9 +454,30 @@ impl Component for AspmApp {
             }
 
             // Settings dialog
-            Msg::SettingsPreservedChanged(val) => {
+            Msg::SettingsEntryChanged(val) => {
                 if let Some(d) = self.settings_dialog.as_mut() {
-                    d.preserved_text = val;
+                    if d.new_entry != val {
+                        d.new_entry = val;
+                        d.entry_error = None;
+                    }
+                }
+            }
+            Msg::SettingsEntryAdd => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    match add_preserved_entry(&d.preserved, &d.new_entry) {
+                        Ok(preserved) => {
+                            d.preserved = preserved;
+                            d.new_entry.clear();
+                            d.entry_error = None;
+                        }
+                        Err(e) => d.entry_error = Some(e),
+                    }
+                }
+            }
+            Msg::SettingsEntryRemove(entry) => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.preserved.retain(|e| *e != entry);
+                    d.entry_error = None;
                 }
             }
             Msg::SettingsAutoArchiveToggled(val) => {
@@ -475,7 +502,9 @@ impl Component for AspmApp {
             }
             Msg::SettingsResetDefault => {
                 if let Some(d) = self.settings_dialog.as_mut() {
-                    d.preserved_text = DEFAULT_PRESERVED.join("\n");
+                    d.preserved = DEFAULT_PRESERVED.iter().map(|s| s.to_string()).collect();
+                    d.new_entry.clear();
+                    d.entry_error = None;
                     d.auto_archive_enabled = true;
                     d.auto_archive_days = DEFAULT_AUTO_ARCHIVE_DAYS.to_string();
                     d.auto_delete_archived_enabled = true;
@@ -867,6 +896,32 @@ impl AspmApp {
                     &json!({"type": "functions", "reqId": req_id, "functions": functions}),
                 );
             }
+            "get_claspignore" => {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                match claspignore_payload(&self.projects[i], &self.settings.preserved, &req_id) {
+                    Ok(payload) => self.send_peer(peer_id, &payload),
+                    Err(e) => reply(self, false, Some(&e)),
+                }
+            }
+            "save_claspignore" => {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                match self.save_claspignore(i, msg) {
+                    Ok(()) => reply(self, true, None),
+                    Err(e) => reply(self, false, Some(&e)),
+                }
+            }
             "run" => {
                 let Some(i) = self.find_project_index(
                     msg["id"].as_str().unwrap_or(""),
@@ -1066,22 +1121,9 @@ impl AspmApp {
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                     .unwrap_or_else(|| self.settings.preserved.clone());
-                let mut entries = Vec::new();
-                let mut seen = Vec::new();
-                for line in raw_preserved {
-                    let entry = line.trim();
-                    let key = clean::normalize_entry(entry);
-                    if !entry.is_empty() && !seen.contains(&key) {
-                        seen.push(key);
-                        entries.push(entry.to_string());
-                    }
-                }
-                if seen.contains(&clean::normalize_entry(".clasp.json")) {
-                    reply(
-                        self,
-                        false,
-                        Some(".clasp.json can't be kept: clasp clone fails if it already exists."),
-                    );
+                let entries = config::sanitize_preserved(raw_preserved);
+                if entries.iter().any(|e| is_clasp_json(e)) {
+                    reply(self, false, Some(CLASP_JSON_ERROR));
                     return;
                 }
                 let auto_archive_enabled = s["auto_archive_enabled"]
@@ -1148,6 +1190,39 @@ impl AspmApp {
         self.projects[index].archived_at = Some(util::now_unix());
         self.save_projects();
         self.notifier.log(format!("Archived project: {name}"));
+    }
+
+    /// Handles `save_claspignore`: writes the rules and, if asked, updates whether Clone Ulang
+    /// keeps the file.
+    fn save_claspignore(&mut self, index: usize, msg: &Value) -> Result<(), String> {
+        let project = &self.projects[index];
+        let root = PathBuf::from(&project.path);
+        if self.cloning.contains(&project.path) {
+            return Err("This project is being re-cloned. Try again when it finishes.".into());
+        }
+        if !root.is_dir() {
+            return Err(MISSING_FOLDER_ERROR.into());
+        }
+        // A missing list must not be read as "remove every rule".
+        let raw = msg["entries"].as_array().ok_or("No .claspignore rules were sent.")?;
+        let rules = claspignore::clean_rules(raw.iter().filter_map(Value::as_str));
+        claspignore::write(&root, &rules).map_err(|e| format!("Could not save .claspignore: {e}"))?;
+        let name = util::format_name_from_path(&root.to_string_lossy());
+        self.touch_project(index);
+        self.notifier.log(format!("Saved .claspignore: {name} ({} rules)", rules.len()));
+
+        if let Some(keep) = msg["keepOnClone"].as_bool() {
+            let preserved = with_preserved(&self.settings.preserved, claspignore::FILE_NAME, keep);
+            if preserved != self.settings.preserved {
+                let settings = Settings { preserved, ..self.settings.clone() };
+                config::save_settings(&settings).map_err(|e| {
+                    format!(".claspignore was saved, but the settings could not be updated: {e}")
+                })?;
+                self.settings = settings;
+            }
+        }
+        self.broadcast_state();
+        Ok(())
     }
 
     fn toggle_pin(&mut self, index: usize) {
@@ -1944,6 +2019,95 @@ impl AspmApp {
             return ContentDialog::new().is_open(false).into();
         };
 
+        let entry_rows: Vec<KeyedView> = if d.preserved.is_empty() {
+            vec![KeyedView::new(
+                "empty",
+                TextBlock::new()
+                    .text("No entries: Clone Ulang removes everything.")
+                    .font_size(12.0)
+                    .foreground(self.muted_color())
+                    .text_wrapping(TextWrapping::Wrap),
+            )]
+        } else {
+            d.preserved
+                .iter()
+                .map(|entry| {
+                    let removed = entry.clone();
+                    KeyedView::new(
+                        format!("entry:{entry}"),
+                        Grid::new()
+                            .columns([GridLength::STAR, GridLength::Auto])
+                            .column_spacing(8.0)
+                            .children((
+                                TextBlock::new()
+                                    .text(entry.as_str())
+                                    // Wrap rather than trim: a tooltip here faults the reactor.
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0),
+                                compact_btn(
+                                    None,
+                                    true,
+                                    on_click(context, move || {
+                                        Msg::SettingsEntryRemove(removed.clone())
+                                    }),
+                                )
+                                .grid_column(1)
+                                .automation_name(format!("Remove {entry}"))
+                                .content("Remove"),
+                            )),
+                    )
+                })
+                .collect()
+        };
+
+        let entry_list = Border::new()
+            .background(ThemeBrush::CardBackground)
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(CornerRadius::uniform(4.0))
+            .content(
+                ScrollViewer::new()
+                    .height(140.0)
+                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                    .content(
+                        StackPanel::new()
+                            .spacing(4.0)
+                            // Right inset keeps the scroll bar off the Remove buttons.
+                            .margin(Thickness::new(8.0, 6.0, 16.0, 6.0))
+                            .keyed_children(entry_rows),
+                    ),
+            );
+
+        // Enter adds the typed entry; the dialog itself has no default button.
+        let add_row = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.0)
+            .key_accelerators(KeyAccelerators::new([KeyAccelerator::new(
+                AcceleratorKey::Enter,
+                AcceleratorModifiers::None,
+                on_click(context, || Msg::SettingsEntryAdd),
+            )]))
+            .children((
+                TextBox::new()
+                    .text(&d.new_entry)
+                    .placeholder_text("e.g. docs/notes.txt")
+                    .grid_column(0)
+                    .on_text_changed(context.callback(Msg::SettingsEntryChanged)),
+                compact_btn(
+                    Some(64.0),
+                    !d.new_entry.trim().is_empty(),
+                    on_click(context, || Msg::SettingsEntryAdd),
+                )
+                .grid_column(1)
+                .content("Add"),
+            ));
+
+        let (entry_hint, entry_hint_color) = match &d.entry_error {
+            Some(error) => (error.as_str(), RED),
+            None => ("Paths are relative to the project folder.", self.muted_color()),
+        };
+
         let auto_archive_row = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
@@ -1994,17 +2158,13 @@ impl AspmApp {
                 TextBlock::new()
                     .text("Files/folders to keep on Clone Ulang")
                     .font_weight(FontWeight::SEMI_BOLD),
+                entry_list,
+                add_row,
                 TextBlock::new()
-                    .text("One per line, relative to the project folder.\nExamples: .idea, tsconfig.json, docs/notes.txt")
+                    .text(entry_hint)
                     .font_size(12.0)
-                    .foreground(self.muted_color())
+                    .foreground(entry_hint_color)
                     .text_wrapping(TextWrapping::Wrap),
-                TextBox::new()
-                    .text(&d.preserved_text)
-                    .accepts_return(true)
-                    .text_wrapping(TextWrapping::NoWrap)
-                    .height(140.0)
-                    .on_text_changed(context.callback(Msg::SettingsPreservedChanged)),
                 Rectangle::new()
                     .height(1.0)
                     .fill(self.divider_color())
@@ -2443,24 +2603,14 @@ impl AspmApp {
         let Some(d) = self.settings_dialog.as_ref() else {
             return;
         };
-        let mut entries: Vec<String> = Vec::new();
-        let mut seen = Vec::new();
-        for line in d.preserved_text.lines() {
-            let entry = line.trim();
-            let key = clean::normalize_entry(entry);
-            if !entry.is_empty() && !seen.contains(&key) {
-                seen.push(key);
-                entries.push(entry.to_string());
+        // Text still sitting in the input counts too, so Save never drops it silently.
+        let entries = match add_preserved_entry(&d.preserved, &d.new_entry) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.messages.push_back(("Error".into(), e));
+                return;
             }
-        }
-        // clasp clone refuses to run in a folder that still has this file
-        if seen.contains(&clean::normalize_entry(".clasp.json")) {
-            self.messages.push_back((
-                "Error".into(),
-                ".clasp.json can't be kept: clasp clone fails if it already exists.".into(),
-            ));
-            return;
-        }
+        };
         let days = match d.auto_archive_days.trim().parse::<u32>() {
             Ok(n) if n >= 1 => n,
             _ if !d.auto_archive_enabled => self.settings.auto_archive_days.max(1),
@@ -2745,6 +2895,58 @@ impl AspmApp {
 }
 
 // ---- UI helpers -------------------------------------------------------------------------------
+
+const MISSING_FOLDER_ERROR: &str = "Project folder not found. Run 'Clone Ulang' first.";
+
+fn is_preserved(preserved: &[String], path: &str) -> bool {
+    let target = clean::normalize_entry(path);
+    preserved.iter().any(|e| clean::normalize_entry(e) == target)
+}
+
+/// The preserved list with `path` added or removed; unchanged if it is already that way.
+fn with_preserved(preserved: &[String], path: &str, keep: bool) -> Vec<String> {
+    let mut out = preserved.to_vec();
+    if !keep {
+        let target = clean::normalize_entry(path);
+        out.retain(|e| clean::normalize_entry(e) != target);
+    } else if !is_preserved(preserved, path) {
+        out.push(path.to_string());
+    }
+    out
+}
+
+/// Reply to `get_claspignore`: the rules clasp currently applies to this project.
+fn claspignore_payload(project: &Project, preserved: &[String], req_id: &str) -> Result<Value, String> {
+    let root = Path::new(&project.path);
+    if !root.is_dir() {
+        return Err(MISSING_FOLDER_ERROR.into());
+    }
+    let file = claspignore::read(root).map_err(|e| format!("Could not read .claspignore: {e}"))?;
+    Ok(json!({
+        "type": "claspignore",
+        "reqId": req_id,
+        "exists": file.is_some(),
+        "entries": file.unwrap_or_else(|| claspignore::DEFAULT_RULES.map(String::from).to_vec()),
+        "defaults": claspignore::DEFAULT_RULES,
+        "keptOnClone": is_preserved(preserved, claspignore::FILE_NAME),
+    }))
+}
+
+const CLASP_JSON_ERROR: &str = ".clasp.json can't be kept: clasp clone fails if it already exists.";
+
+/// clasp clone refuses to run in a folder that still has this file.
+fn is_clasp_json(entry: &str) -> bool {
+    clean::normalize_entry(entry) == clean::normalize_entry(".clasp.json")
+}
+
+/// The preserved list with `input` appended; blank input and duplicates leave it unchanged.
+fn add_preserved_entry(preserved: &[String], input: &str) -> Result<Vec<String>, String> {
+    let entries = config::sanitize_preserved(preserved.iter().map(String::as_str).chain([input]));
+    if entries.iter().any(|e| is_clasp_json(e)) {
+        return Err(CLASP_JSON_ERROR.into());
+    }
+    Ok(entries)
+}
 
 fn on_click(context: &ViewContext<AspmApp>, make: impl Fn() -> Msg + 'static) -> Callback<()> {
     context.callback(move |()| make())
@@ -3058,6 +3260,23 @@ mod tests {
             purge_expired_archived_projects(&mut projects, now + 100 * day, 0);
         assert!(removed0.is_empty());
         assert!(!changed0);
+    }
+
+    #[test]
+    fn add_preserved_entry_appends_dedupes_and_rejects_clasp_json() {
+        let base = vec![".idea".to_string()];
+        assert_eq!(add_preserved_entry(&base, "  .ua ").unwrap(), vec![".idea", ".ua"]);
+        assert_eq!(add_preserved_entry(&base, "   ").unwrap(), base);
+        assert_eq!(add_preserved_entry(&base, r".\.IDEA/").unwrap(), base);
+        assert_eq!(add_preserved_entry(&base, r".\.clasp.json"), Err(CLASP_JSON_ERROR.into()));
+    }
+
+    #[test]
+    fn with_preserved_adds_and_removes_by_normalized_path() {
+        let base = vec![".idea".to_string(), r".\.ClaspIgnore".to_string()];
+        assert_eq!(with_preserved(&base, ".claspignore", true), base);
+        assert_eq!(with_preserved(&base, ".claspignore", false), vec![".idea"]);
+        assert_eq!(with_preserved(&base[..1], ".claspignore", true), vec![".idea", ".claspignore"]);
     }
 
     /// Real clasp: needs `clasp login`. cargo test live_clone -- --ignored --nocapture

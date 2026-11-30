@@ -3,6 +3,7 @@
 mod app;
 mod bridge;
 mod clasp;
+mod claspignore;
 mod clean;
 mod config;
 mod single_instance;
