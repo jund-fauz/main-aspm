@@ -67,7 +67,7 @@ pub fn squash(text: &str) -> String {
     text.to_lowercase().chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).collect()
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Script {
     pub id: String,
     pub name: String,
@@ -167,6 +167,108 @@ pub fn timestamp() -> String {
     chrono::Local::now().format("[%Y-%m-%d %H:%M:%S]").to_string()
 }
 
+pub fn now_unix() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+pub const SECS_PER_DAY: i64 = 86_400;
+
+/// Returns true when `last_activity_unix` is strictly older than `max_days` days.
+pub fn is_stale(last_activity_unix: i64, now_unix: i64, max_days: u32) -> bool {
+    if max_days == 0 {
+        return false;
+    }
+    now_unix.saturating_sub(last_activity_unix) > i64::from(max_days) * SECS_PER_DAY
+}
+
+fn system_time_to_unix(t: SystemTime) -> Option<i64> {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
+/// Latest modified timestamp (Unix seconds) of any regular file in `folder`,
+/// skipping hidden directories (`.idea`, `.git`, etc.) and `node_modules`.
+/// Falls back to `folder`'s own mtime when the directory exists but contains no regular files.
+pub fn latest_project_mtime(folder: &Path) -> Option<i64> {
+    if !folder.is_dir() {
+        return None;
+    }
+    let mut latest: Option<i64> = None;
+    scan_latest_mtime(folder, &mut latest);
+    if latest.is_some() {
+        return latest;
+    }
+    std::fs::metadata(folder).ok().and_then(|m| m.modified().ok()).and_then(system_time_to_unix)
+}
+
+fn scan_latest_mtime(dir: &Path, latest: &mut Option<i64>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with('.') && name != "node_modules" {
+                scan_latest_mtime(&entry.path(), latest);
+            }
+        } else if kind.is_file() {
+            if let Some(ts) = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(system_time_to_unix) {
+                *latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InactivityStatus {
+    /// Still active (no change needed).
+    Active,
+    /// Active due to newer local files; caller may cache this timestamp in `last_touched`.
+    Refreshed(i64),
+    /// Neither `last_touched` nor local folder exists yet; seed `last_touched` to `now`.
+    SeedNow,
+    /// Untouched for strictly longer than `max_days`; archive and record `last_activity`.
+    ShouldArchive(i64),
+}
+
+/// Evaluates whether a project should be auto-archived using ASPM `last_touched` + local folder mtime.
+/// Short-circuits without disk I/O when `last_touched` is already within `max_days`.
+pub fn evaluate_inactivity(last_touched: Option<i64>, folder: &Path, now: i64, max_days: u32) -> InactivityStatus {
+    if max_days == 0 {
+        return InactivityStatus::Active;
+    }
+    if let Some(ts) = last_touched {
+        if !is_stale(ts, now, max_days) {
+            return InactivityStatus::Active;
+        }
+        let effective = latest_project_mtime(folder).map_or(ts, |m| m.max(ts));
+        if is_stale(effective, now, max_days) {
+            InactivityStatus::ShouldArchive(effective)
+        } else {
+            InactivityStatus::Refreshed(effective)
+        }
+    } else if let Some(mtime) = latest_project_mtime(folder) {
+        if is_stale(mtime, now, max_days) {
+            InactivityStatus::ShouldArchive(mtime)
+        } else {
+            InactivityStatus::Refreshed(mtime)
+        }
+    } else {
+        InactivityStatus::SeedNow
+    }
+}
+
+pub fn format_inactive_age(last_touched: Option<i64>, now: i64) -> Option<String> {
+    let ts = last_touched?;
+    let days = now.saturating_sub(ts) / SECS_PER_DAY;
+    Some(if days <= 0 { "<1d ago".into() } else { format!("{days}d ago") })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +317,58 @@ mod tests {
         assert_eq!(find_scripts_by_title("sheet gen", &scripts)[0].name, "SHEET GENERATOR");
         assert_eq!(find_scripts_by_title("eet", &scripts).len(), 3);
         assert!(find_scripts_by_title("zzz", &scripts).is_empty());
+    }
+
+    #[test]
+    fn stale_boundary() {
+        let now = 10_000_000;
+        let fourteen_days = 14 * SECS_PER_DAY;
+        assert!(!is_stale(now - fourteen_days, now, 14)); // exactly 14 days -> not > 14
+        assert!(is_stale(now - fourteen_days - 1, now, 14)); // 14 days + 1 sec -> stale
+        assert!(!is_stale(now - 30 * SECS_PER_DAY, now, 0)); // 0 disables
+    }
+
+    #[test]
+    fn inactivity_evaluation_and_dotdir_filtering() {
+        let root = std::env::temp_dir().join(format!("aspm-inactivity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".idea")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("Code.gs"), b"function a() {}").unwrap();
+        std::fs::write(root.join(".idea/workspace.xml"), b"<xml/>").unwrap();
+        std::fs::write(root.join("node_modules/pkg.js"), b"x").unwrap();
+
+        let now = now_unix();
+        let mtime = latest_project_mtime(&root).expect("folder has Code.gs");
+        assert!((now - mtime).abs() < 60);
+
+        // Fresh last_touched -> Active without needing disk mtime
+        let missing = root.join("does-not-exist");
+        assert_eq!(evaluate_inactivity(Some(now - 5 * SECS_PER_DAY), &missing, now, 14), InactivityStatus::Active);
+
+        // Stale last_touched + missing folder -> ShouldArchive
+        let old = now - 20 * SECS_PER_DAY;
+        assert_eq!(evaluate_inactivity(Some(old), &missing, now, 14), InactivityStatus::ShouldArchive(old));
+
+        // Stale last_touched + fresh local file -> Refreshed(mtime)
+        assert_eq!(evaluate_inactivity(Some(old), &root, now, 14), InactivityStatus::Refreshed(mtime));
+
+        // None + missing folder -> SeedNow
+        assert_eq!(evaluate_inactivity(None, &missing, now, 14), InactivityStatus::SeedNow);
+
+        // None + fresh local folder -> Refreshed(mtime)
+        assert_eq!(evaluate_inactivity(None, &root, now, 14), InactivityStatus::Refreshed(mtime));
+
+        // None + folder with old mtime -> ShouldArchive (simulated by advancing `now` 20 days ahead)
+        assert_eq!(
+            evaluate_inactivity(None, &root, mtime + 20 * SECS_PER_DAY, 14),
+            InactivityStatus::ShouldArchive(mtime)
+        );
+
+        assert_eq!(format_inactive_age(Some(now - 15 * SECS_PER_DAY), now).as_deref(), Some("15d ago"));
+        assert_eq!(format_inactive_age(Some(now - 100), now).as_deref(), Some("<1d ago"));
+        assert_eq!(format_inactive_age(None, now), None);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 //! The main window and its dialogs.
 
 use crate::bridge::{self, Bridge, BridgeEvent};
-use crate::config::{self, DEFAULT_PRESERVED, Project};
+use crate::config::{self, DEFAULT_ARCHIVE_DELETE_DAYS, DEFAULT_AUTO_ARCHIVE_DAYS, DEFAULT_PRESERVED, Project, Settings};
 use crate::util::{self, DEFAULT_DIR, Script};
 use crate::{clasp, clean};
 use eframe::egui::{
@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
+
+const ARCHIVE_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 const BLUE: Color32 = Color32::from_rgb(0x34, 0x98, 0xdb);
 const GREEN: Color32 = Color32::from_rgb(0x2e, 0xcc, 0x71);
@@ -21,6 +24,7 @@ const ORANGE: Color32 = Color32::from_rgb(0xf3, 0x9c, 0x12);
 const PURPLE: Color32 = Color32::from_rgb(0x8e, 0x44, 0xad);
 const WEBSTORM: Color32 = Color32::from_rgb(0x08, 0x7c, 0xfa);
 const OK_GREEN: Color32 = Color32::from_rgb(0x27, 0xae, 0x60);
+const TEAL: Color32 = Color32::from_rgb(0x16, 0xa0, 0x85);
 
 enum AppEvent {
     Log(String),
@@ -30,6 +34,9 @@ enum AppEvent {
     PushPrompt(PushJob, clasp::PushPrompt),
     Fetched { generation: u64, title: String, versions: clasp::Versions },
     Searched { generation: u64, result: Result<Vec<Script>, String> },
+    PeerFetched { peer_id: u64, req_id: String, script_id: String, title: String, versions: clasp::Versions },
+    PeerSearched { peer_id: u64, req_id: String, result: Result<Vec<Script>, String> },
+    AutoArchiveChecked { generation: u64, now: i64, updates: Vec<(String, String, util::InactivityStatus)> },
 }
 
 /// Cloneable handle for background threads to talk to the UI.
@@ -84,6 +91,14 @@ struct PushJob {
     script_id: String,
 }
 
+struct SettingsDialog {
+    preserved_text: String,
+    auto_archive_enabled: bool,
+    auto_archive_days: String,
+    auto_delete_archived_enabled: bool,
+    auto_delete_archived_days: String,
+}
+
 #[derive(Clone, Copy)]
 enum RowAction {
     Delete(usize),
@@ -92,24 +107,30 @@ enum RowAction {
     Push(usize),
     Run(usize),
     WebStorm(usize),
+    Archive(usize),
+    Restore(usize),
+    TogglePin(usize),
 }
 
 pub struct AspmApp {
     projects: Vec<Project>,
     // Multi-select clone is disabled for now; Clone Ulang is per project row.
     // checked: Vec<bool>,
-    preserved: Vec<String>,
+    settings: Settings,
     log: String,
     notifier: Notifier,
     events: Receiver<AppEvent>,
     bridge: Option<Bridge>,
     bridge_events: Receiver<BridgeEvent>,
     bridge_status: (String, Color32),
+    chrome_clients: usize,
     pending_runs: HashMap<String, (String, u64)>, // request id -> (label, client id)
     cloning: HashSet<String>, // paths of projects being re-cloned
     generation: u64,
+    archive_generation: u64,
+    last_archive_check: Instant,
     project_dialog: Option<ProjectDialog>,
-    settings_dialog: Option<String>,
+    settings_dialog: Option<SettingsDialog>,
     run_dialog: Option<RunDialog>,
     delete_confirm: Option<usize>,
     push_prompt: Option<(PushJob, clasp::PushPrompt)>,
@@ -134,20 +155,29 @@ impl AspmApp {
         let (bridge_tx, bridge_events) = mpsc::channel();
         let wake_ctx = ctx.clone();
 
-        let projects = config::load_projects();
+        let mut projects = config::load_projects();
+        for p in &mut projects {
+            if p.pinned && p.archived {
+                p.archived = false;
+                p.archived_at = None;
+            }
+        }
         let mut app = Self {
             // checked: vec![false; projects.len()],
             projects,
-            preserved: config::load_preserved(),
+            settings: config::load_settings(),
             log: String::new(),
             notifier,
             events,
             bridge: None,
             bridge_events,
             bridge_status: ("Chrome: not connected".into(), Color32::GRAY),
+            chrome_clients: 0,
             pending_runs: HashMap::new(),
             cloning: HashSet::new(),
             generation: 0,
+            archive_generation: 0,
+            last_archive_check: Instant::now(),
             project_dialog: None,
             settings_dialog: None,
             run_dialog: None,
@@ -164,6 +194,8 @@ impl AspmApp {
                 app.notifier.log(format!("Could not start Chrome bridge on port {}: {e}", bridge::PORT));
             }
         }
+        app.purge_expired_archived();
+        app.schedule_auto_archive_check();
         app
     }
 
@@ -172,21 +204,59 @@ impl AspmApp {
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                AppEvent::Log(line) => self.log.push_str(&line),
+                AppEvent::Log(line) => {
+                    self.log.push_str(&line);
+                    if let Some(bridge) = &self.bridge {
+                        bridge.broadcast_to_peers(&json!({"type": "log", "line": line}));
+                    }
+                }
                 AppEvent::Message(title, body) => self.messages.push_back((title, body)),
                 AppEvent::CloneFinished(path) => {
                     self.cloning.remove(&path);
+                    if let Some(bridge) = &self.bridge {
+                        bridge.broadcast_to_peers(&json!({"type": "clone_finished", "path": path}));
+                    }
+                    self.broadcast_state();
                 }
                 AppEvent::Pushed { script_id } => self.refresh_editor_tabs(&script_id),
-                AppEvent::PushPrompt(job, prompt) => self.push_prompt = Some((job, prompt)),
+                AppEvent::PushPrompt(job, prompt) => {
+                    self.push_prompt = Some((job, prompt));
+                    if let (Some(bridge), Some(payload)) = (&self.bridge, self.push_prompt_payload()) {
+                        bridge.broadcast_to_peers(&payload);
+                    }
+                }
                 AppEvent::Fetched { generation, title, versions } => self.on_fetched(generation, title, versions),
                 AppEvent::Searched { generation, result } => self.on_searched(generation, result),
+                AppEvent::PeerFetched { peer_id, req_id, script_id, title, versions } => {
+                    let suggested_path = suggested_project_path(&title, "latest");
+                    self.send_peer(
+                        peer_id,
+                        &json!({
+                            "type": "fetched",
+                            "reqId": req_id,
+                            "scriptId": script_id,
+                            "title": title,
+                            "versions": versions.list,
+                            "descriptions": versions.descriptions,
+                            "suggestedPath": suggested_path,
+                        }),
+                    );
+                }
+                AppEvent::PeerSearched { peer_id, req_id, result } => match result {
+                    Ok(matches) => self.send_peer(peer_id, &json!({"type": "searched", "reqId": req_id, "matches": matches})),
+                    Err(e) => self.send_peer(peer_id, &json!({"type": "searched", "reqId": req_id, "error": e})),
+                },
+                AppEvent::AutoArchiveChecked { generation, now, updates } => {
+                    self.on_auto_archive_checked(generation, now, updates);
+                }
             }
         }
         while let Ok(event) = self.bridge_events.try_recv() {
             match event {
                 BridgeEvent::Clients(ids) => self.on_bridge_clients(&ids),
                 BridgeEvent::Message(msg) => self.on_bridge_message(ctx, &msg),
+                BridgeEvent::PeerConnected(peer_id) => self.on_peer_connected(peer_id),
+                BridgeEvent::PeerCommand { peer_id, msg } => self.on_peer_command(peer_id, &msg),
             }
         }
     }
@@ -195,7 +265,510 @@ impl AspmApp {
         if let Err(e) = config::save_projects(&self.projects) {
             self.messages.push_back(("Error".into(), format!("Could not save the project list:\n{e}")));
         }
+        self.broadcast_state();
         // self.checked.resize(self.projects.len(), false);
+    }
+
+    // ---- IDE plugin RPC (WebStorm thin client) --------------------------------------------------
+
+    fn send_peer(&self, peer_id: u64, msg: &Value) {
+        if let Some(bridge) = &self.bridge {
+            bridge.send_to_peer(peer_id, msg);
+        }
+    }
+
+    fn state_payload(&self) -> Value {
+        json!({
+            "type": "state",
+            "projects": self.projects,
+            "settings": self.settings,
+            "cloning": self.cloning.iter().collect::<Vec<_>>(),
+            "chromeCount": self.chrome_clients,
+            "bridgeStatus": self.bridge_status.0,
+            "defaultDir": DEFAULT_DIR,
+            "defaultPreserved": DEFAULT_PRESERVED,
+            "defaultAutoArchiveDays": DEFAULT_AUTO_ARCHIVE_DAYS,
+            "defaultArchiveDeleteDays": DEFAULT_ARCHIVE_DELETE_DAYS,
+        })
+    }
+
+    fn broadcast_state(&self) {
+        if let Some(bridge) = &self.bridge {
+            bridge.broadcast_to_peers(&self.state_payload());
+        }
+    }
+
+    fn push_prompt_payload(&self) -> Option<Value> {
+        let (job, prompt) = self.push_prompt.as_ref()?;
+        let kind = match prompt {
+            clasp::PushPrompt::ManifestOverwrite => "manifest_overwrite",
+            clasp::PushPrompt::Login => "login",
+            clasp::PushPrompt::EnableApi => "enable_api",
+        };
+        Some(json!({
+            "type": "push_prompt",
+            "name": job.name,
+            "kind": kind,
+            "title": prompt.title(),
+            "question": prompt.question(),
+            "url": if *prompt == clasp::PushPrompt::EnableApi { Some(clasp::APPS_SCRIPT_SETTINGS_URL) } else { None },
+        }))
+    }
+
+    fn on_peer_connected(&self, peer_id: u64) {
+        self.send_peer(peer_id, &self.state_payload());
+        let tail = log_tail(&self.log, 65_536);
+        self.send_peer(peer_id, &json!({"type": "log_snapshot", "text": tail}));
+        if let Some(payload) = self.push_prompt_payload() {
+            self.send_peer(peer_id, &payload);
+        }
+    }
+
+    fn find_project_index(&self, id: &str, path: &str) -> Option<usize> {
+        let norm = |p: &str| p.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+        let target_path = norm(path);
+        if !id.is_empty() && !target_path.is_empty() {
+            if let Some(i) = self.projects.iter().position(|p| p.id == id && norm(&p.path) == target_path) {
+                return Some(i);
+            }
+        }
+        if !target_path.is_empty() {
+            if let Some(i) = self.projects.iter().position(|p| norm(&p.path) == target_path) {
+                return Some(i);
+            }
+        }
+        if !id.is_empty() {
+            return self.projects.iter().position(|p| p.id == id);
+        }
+        None
+    }
+
+    fn on_peer_command(&mut self, peer_id: u64, msg: &Value) {
+        let cmd = msg["cmd"].as_str().unwrap_or("");
+        let req_id = msg["reqId"].as_str().unwrap_or("").to_string();
+        let reply = |this: &Self, ok: bool, err: Option<&str>| {
+            if !req_id.is_empty() {
+                this.send_peer(peer_id, &json!({"type": "cmd_result", "reqId": req_id, "ok": ok, "error": err}));
+            }
+        };
+
+        match cmd {
+            "get_state" => self.on_peer_connected(peer_id),
+            "refresh" => {
+                self.purge_expired_archived();
+                self.schedule_auto_archive_check();
+                self.broadcast_state();
+                reply(self, true, None);
+            }
+            "clone" => {
+                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                self.start_clone(i);
+                reply(self, true, None);
+            }
+            "push" => {
+                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                let path = PathBuf::from(&self.projects[i].path);
+                if !path.join(".clasp.json").is_file() {
+                    reply(self, false, Some("No .clasp.json found. Run 'Clone Ulang' first."));
+                    return;
+                }
+                self.touch_project(i);
+                let name = util::format_name_from_path(&path.to_string_lossy());
+                let job = PushJob { name, path, script_id: self.projects[i].id.clone() };
+                spawn_push(self.notifier.clone(), job, false);
+                reply(self, true, None);
+            }
+            "push_prompt_answer" => {
+                let yes = msg["answer"].as_bool().unwrap_or(false);
+                self.resolve_push_prompt(yes);
+                reply(self, true, None);
+            }
+            "list_functions" => {
+                let path = msg["path"].as_str().unwrap_or("");
+                let resolved = if !path.is_empty() {
+                    PathBuf::from(path)
+                } else if let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), "") {
+                    PathBuf::from(&self.projects[i].path)
+                } else {
+                    PathBuf::new()
+                };
+                let functions = if resolved.is_dir() { util::list_local_functions(&resolved) } else { Vec::new() };
+                self.send_peer(peer_id, &json!({"type": "functions", "reqId": req_id, "functions": functions}));
+            }
+            "run" => {
+                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                let fn_name = msg["functionName"].as_str().unwrap_or("").trim();
+                if !regex::Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap().is_match(fn_name) {
+                    reply(self, false, Some("Enter a valid function name."));
+                    return;
+                }
+                let file_hint = msg["fileHint"].as_str().unwrap_or("");
+                let reload = msg["reload"].as_bool().unwrap_or(true);
+                let project = self.projects[i].clone();
+                match self.dispatch_run(&project, fn_name, file_hint, reload) {
+                    Ok(()) => {
+                        self.touch_project(i);
+                        reply(self, true, None);
+                    }
+                    Err((_, body)) => reply(self, false, Some(&body)),
+                }
+            }
+            "toggle_pin" => {
+                if let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) {
+                    self.toggle_pin(i);
+                    reply(self, true, None);
+                } else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                }
+            }
+            "archive" => {
+                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                if self.projects[i].pinned {
+                    reply(self, false, Some("Pinned scripts cannot be archived."));
+                    return;
+                }
+                if self.cloning.contains(&self.projects[i].path) {
+                    reply(self, false, Some("Cannot archive while cloning."));
+                    return;
+                }
+                self.archive_project(i);
+                reply(self, true, None);
+            }
+            "restore" => {
+                if let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) {
+                    self.restore_project(i);
+                    reply(self, true, None);
+                } else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                }
+            }
+            "delete" => {
+                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                if self.delete_confirm.is_some() || self.run_dialog.is_some() || self.project_dialog.is_some() {
+                    reply(self, false, Some("Close active dialog in ASPM before deleting."));
+                    return;
+                }
+                let name = util::format_name_from_path(&self.projects[i].path);
+                self.projects.remove(i);
+                self.save_projects();
+                self.notifier.log(format!("Deleted project: {name}"));
+                reply(self, true, None);
+            }
+            "fetch_info" => {
+                let mut text = msg["input"].as_str().unwrap_or("").trim().to_string();
+                if text.is_empty() {
+                    reply(self, false, Some("Please enter a Script ID, editor URL or title first."));
+                    return;
+                }
+                if let Some(id) = util::script_id_from_url(&text) {
+                    text = id;
+                }
+                let n = self.notifier.clone();
+                if !util::looks_like_script_id(&text) {
+                    thread::spawn(move || {
+                        let result = clasp::list_scripts().map(|scripts| util::find_scripts_by_title(&text, &scripts));
+                        n.send(AppEvent::PeerSearched { peer_id, req_id, result });
+                    });
+                } else {
+                    thread::spawn(move || {
+                        let title = clasp::list_scripts()
+                            .ok()
+                            .and_then(|scripts| scripts.into_iter().find(|s| s.id == text).map(|s| s.name))
+                            .unwrap_or_else(|| "New Script".into());
+                        let versions = clasp::versions(&text);
+                        n.send(AppEvent::PeerFetched { peer_id, req_id, script_id: text, title, versions });
+                    });
+                }
+            }
+            "suggest_path" => {
+                let title = msg["title"].as_str().unwrap_or("");
+                let version = msg["version"].as_str().unwrap_or("latest");
+                let path = suggested_project_path(title, version);
+                self.send_peer(peer_id, &json!({"type": "suggested_path", "reqId": req_id, "path": path}));
+            }
+            "add_project" => {
+                let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                let mut path = msg["path"].as_str().unwrap_or("").trim().to_string();
+                let title = msg["title"].as_str().unwrap_or("").trim();
+                let version = msg["version"].as_str().unwrap_or("latest").trim().to_string();
+                let version = if version.is_empty() { "latest".into() } else { version };
+                if path.is_empty() && !title.is_empty() {
+                    path = suggested_project_path(title, &version);
+                }
+                if id.is_empty() || path.is_empty() {
+                    reply(self, false, Some("Script ID and local path are required."));
+                    return;
+                }
+                if let Some(existing_idx) = self.projects.iter().position(|p| p.id == id) {
+                    if self.projects[existing_idx].archived {
+                        self.restore_project(existing_idx);
+                        reply(self, true, None);
+                    } else {
+                        reply(self, false, Some("Project is already in the ASPM list."));
+                    }
+                    return;
+                }
+                let name = util::format_name_from_path(&path);
+                self.projects.push(Project {
+                    id: id.clone(),
+                    path,
+                    version,
+                    archived: false,
+                    archived_at: None,
+                    pinned: false,
+                    last_touched: Some(util::now_unix()),
+                });
+                self.save_projects();
+                self.notifier.log(format!("Added project: {name} ({id})"));
+                reply(self, true, None);
+            }
+            "edit_project" => {
+                let old_id = msg["oldId"].as_str().unwrap_or("");
+                let old_path = msg["oldPath"].as_str().unwrap_or("");
+                let Some(i) = self.find_project_index(old_id, old_path) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                let path = msg["path"].as_str().unwrap_or("").trim().to_string();
+                let version = msg["version"].as_str().unwrap_or("latest").trim().to_string();
+                if id.is_empty() || path.is_empty() {
+                    reply(self, false, Some("All fields are required."));
+                    return;
+                }
+                let prev = &self.projects[i];
+                self.projects[i] = Project {
+                    id,
+                    path,
+                    version: if version.is_empty() { "latest".into() } else { version },
+                    archived: prev.archived,
+                    archived_at: prev.archived_at,
+                    pinned: prev.pinned,
+                    last_touched: Some(util::now_unix()),
+                };
+                self.save_projects();
+                reply(self, true, None);
+            }
+            "save_settings" => {
+                let s = &msg["settings"];
+                let raw_preserved: Vec<String> = s["preserved"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_else(|| self.settings.preserved.clone());
+                let mut entries = Vec::new();
+                let mut seen = Vec::new();
+                for line in raw_preserved {
+                    let entry = line.trim();
+                    let key = clean::normalize_entry(entry);
+                    if !entry.is_empty() && !seen.contains(&key) {
+                        seen.push(key);
+                        entries.push(entry.to_string());
+                    }
+                }
+                if seen.contains(&clean::normalize_entry(".clasp.json")) {
+                    reply(self, false, Some(".clasp.json can't be kept: clasp clone fails if it already exists."));
+                    return;
+                }
+                let auto_archive_enabled = s["auto_archive_enabled"].as_bool().unwrap_or(self.settings.auto_archive_enabled);
+                let auto_archive_days = s["auto_archive_days"].as_u64().unwrap_or(self.settings.auto_archive_days as u64) as u32;
+                if auto_archive_enabled && auto_archive_days < 1 {
+                    reply(self, false, Some("Auto-archive duration must be at least 1 day."));
+                    return;
+                }
+                let auto_delete_archived_enabled =
+                    s["auto_delete_archived_enabled"].as_bool().unwrap_or(self.settings.auto_delete_archived_enabled);
+                let auto_delete_archived_days =
+                    s["auto_delete_archived_days"].as_u64().unwrap_or(self.settings.auto_delete_archived_days as u64) as u32;
+                if auto_delete_archived_enabled && auto_delete_archived_days < 1 {
+                    reply(self, false, Some("Auto-delete archive duration must be at least 1 day."));
+                    return;
+                }
+                let new_settings = Settings {
+                    preserved: entries,
+                    auto_archive_enabled,
+                    auto_archive_days: auto_archive_days.max(1),
+                    auto_delete_archived_enabled,
+                    auto_delete_archived_days: auto_delete_archived_days.max(1),
+                };
+                match config::save_settings(&new_settings) {
+                    Ok(()) => {
+                        self.settings = new_settings;
+                        self.purge_expired_archived();
+                        self.schedule_auto_archive_check();
+                        self.broadcast_state();
+                        reply(self, true, None);
+                    }
+                    Err(e) => reply(self, false, Some(&format!("Could not save settings: {e}"))),
+                }
+            }
+            _ => reply(self, false, Some("Unknown command.")),
+        }
+    }
+
+    fn touch_project(&mut self, index: usize) {
+        if let Some(p) = self.projects.get_mut(index) {
+            p.last_touched = Some(util::now_unix());
+            self.save_projects();
+        }
+    }
+
+    fn archive_project(&mut self, index: usize) {
+        if self.projects[index].pinned {
+            return;
+        }
+        let name = util::format_name_from_path(&self.projects[index].path);
+        self.projects[index].archived = true;
+        self.projects[index].archived_at = Some(util::now_unix());
+        self.save_projects();
+        self.notifier.log(format!("Archived project: {name}"));
+    }
+
+    fn toggle_pin(&mut self, index: usize) {
+        let name = util::format_name_from_path(&self.projects[index].path);
+        let pinned = !self.projects[index].pinned;
+        self.projects[index].pinned = pinned;
+        if pinned {
+            self.projects[index].archived = false;
+            self.projects[index].archived_at = None;
+        }
+        self.projects[index].last_touched = Some(util::now_unix());
+        self.save_projects();
+        let verb = if pinned { "Pinned" } else { "Unpinned" };
+        self.notifier.log(format!("{verb} project: {name}"));
+    }
+
+    fn restore_project(&mut self, index: usize) {
+        let name = util::format_name_from_path(&self.projects[index].path);
+        self.projects[index].archived = false;
+        self.projects[index].archived_at = None;
+        self.projects[index].last_touched = Some(util::now_unix());
+        self.save_projects();
+        self.notifier.log(format!("Restored project: {name}"));
+    }
+
+    fn purge_expired_archived(&mut self) {
+        if !self.settings.auto_delete_archived_enabled || self.settings.auto_delete_archived_days == 0 {
+            return;
+        }
+        // Avoid shifting indices while a modal holds an index into `self.projects`.
+        if self.delete_confirm.is_some() || self.run_dialog.is_some() || self.project_dialog.is_some() {
+            return;
+        }
+        let now = util::now_unix();
+        let max_days = self.settings.auto_delete_archived_days;
+        let (removed_names, changed) = purge_expired_archived_projects(&mut self.projects, now, max_days);
+        if changed {
+            self.save_projects();
+        }
+        if !removed_names.is_empty() {
+            self.notifier.log(format!(
+                "Auto-deleted {} archived project(s) from list (>{max_days} days in archive): {}",
+                removed_names.len(),
+                removed_names.join(", ")
+            ));
+        }
+    }
+
+    fn schedule_auto_archive_check(&mut self) {
+        self.last_archive_check = Instant::now();
+        if !self.settings.auto_archive_enabled || self.settings.auto_archive_days == 0 {
+            return;
+        }
+        self.archive_generation += 1;
+        let generation = self.archive_generation;
+        let max_days = self.settings.auto_archive_days;
+        let candidates: Vec<(String, String, Option<i64>)> = self
+            .projects
+            .iter()
+            .filter(|p| !p.archived && !p.pinned && !self.cloning.contains(&p.path))
+            .map(|p| (p.id.clone(), p.path.clone(), p.last_touched))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let n = self.notifier.clone();
+        thread::spawn(move || {
+            let now = util::now_unix();
+            let mut updates = Vec::new();
+            for (id, path, last_touched) in candidates {
+                let status = util::evaluate_inactivity(last_touched, Path::new(&path), now, max_days);
+                if status != util::InactivityStatus::Active {
+                    updates.push((id, path, status));
+                }
+            }
+            if !updates.is_empty() {
+                n.send(AppEvent::AutoArchiveChecked { generation, now, updates });
+            }
+        });
+    }
+
+    fn on_auto_archive_checked(
+        &mut self,
+        generation: u64,
+        now: i64,
+        updates: Vec<(String, String, util::InactivityStatus)>,
+    ) {
+        if generation != self.archive_generation || !self.settings.auto_archive_enabled {
+            return;
+        }
+        let mut changed = false;
+        let mut archived_names = Vec::new();
+        for (id, path, status) in updates {
+            let Some(project) = self.projects.iter_mut().find(|p| p.id == id && p.path == path && !p.archived && !p.pinned) else {
+                continue;
+            };
+            if project.last_touched.is_some_and(|t| t >= now) || self.cloning.contains(&project.path) {
+                continue;
+            }
+            match status {
+                util::InactivityStatus::ShouldArchive(last_activity) => {
+                    project.archived = true;
+                    project.archived_at = Some(now);
+                    project.last_touched = Some(last_activity);
+                    archived_names.push(util::format_name_from_path(&project.path));
+                    changed = true;
+                }
+                util::InactivityStatus::Refreshed(mtime) => {
+                    if project.last_touched.is_none_or(|t| mtime > t) {
+                        project.last_touched = Some(mtime);
+                        changed = true;
+                    }
+                }
+                util::InactivityStatus::SeedNow => {
+                    if project.last_touched.is_none() {
+                        project.last_touched = Some(now);
+                        changed = true;
+                    }
+                }
+                util::InactivityStatus::Active => {}
+            }
+        }
+        if changed {
+            self.save_projects();
+        }
+        if !archived_names.is_empty() {
+            self.notifier.log(format!(
+                "Auto-archived {} inactive project(s) (>{} days): {}",
+                archived_names.len(),
+                self.settings.auto_archive_days,
+                archived_names.join(", ")
+            ));
+        }
     }
 
     // ---- main window --------------------------------------------------------------------------
@@ -207,7 +780,13 @@ impl AspmApp {
                 self.open_project_dialog(None);
             }
             if ui.button("Settings").clicked() {
-                self.settings_dialog = Some(self.preserved.join("\n"));
+                self.settings_dialog = Some(SettingsDialog {
+                    preserved_text: self.settings.preserved.join("\n"),
+                    auto_archive_enabled: self.settings.auto_archive_enabled,
+                    auto_archive_days: self.settings.auto_archive_days.max(1).to_string(),
+                    auto_delete_archived_enabled: self.settings.auto_delete_archived_enabled,
+                    auto_delete_archived_days: self.settings.auto_delete_archived_days.max(1).to_string(),
+                });
             }
             ui.label(RichText::new(&self.bridge_status.0).color(self.bridge_status.1).size(12.5));
             // Multi-select clone, disabled for now (Clone Ulang is on each project row):
@@ -234,49 +813,92 @@ impl AspmApp {
         // }
 
         let mut action = None;
+        let pinned_indices: Vec<usize> =
+            self.projects.iter().enumerate().filter(|(_, p)| !p.archived && p.pinned).map(|(i, _)| i).collect();
+        let other_indices: Vec<usize> =
+            self.projects.iter().enumerate().filter(|(_, p)| !p.archived && !p.pinned).map(|(i, _)| i).collect();
+        let archived_indices: Vec<usize> =
+            self.projects.iter().enumerate().filter(|(_, p)| p.archived).map(|(i, _)| i).collect();
+        let has_active = !pinned_indices.is_empty() || !other_indices.is_empty();
+
         egui::Frame::group(ui.style()).show(ui, |ui| {
             // ui.label(RichText::new("Select Projects to Clone").weak());
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0; // rows sit tight against the borders
-                for (i, project) in self.projects.iter().enumerate() {
-                    if i > 0 {
+                if !has_active && !archived_indices.is_empty() {
+                    ui.label(RichText::new("No active projects.").weak());
+                }
+
+                if !pinned_indices.is_empty() {
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(0xf2, 0xfa, 0xf8))
+                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xb8, 0xe2, 0xd8)))
+                        .show(ui, |ui| {
+                            let header = RichText::new(format!("Pinned ({})", pinned_indices.len())).strong().color(TEAL);
+                            egui::CollapsingHeader::new(header).id_salt("pinned_projects").default_open(true).show(ui, |ui| {
+                                for (row_idx, &i) in pinned_indices.iter().enumerate() {
+                                    if row_idx > 0 {
+                                        ui.add(egui::Separator::default().spacing(2.0));
+                                    }
+                                    self.active_project_row(ui, i, &mut action);
+                                }
+                            });
+                        });
+                    if !other_indices.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("Projects ({})", other_indices.len())).strong().weak().small());
+                        ui.add_space(2.0);
+                    }
+                }
+
+                for (row_idx, &i) in other_indices.iter().enumerate() {
+                    if row_idx > 0 {
                         ui.add(egui::Separator::default().spacing(2.0)); // horizontal border between scripts
                     }
-                    let mut name = util::format_name_from_path(&project.path);
-                    if project.version != "latest" {
-                        name.push_str(&format!(" (v{})", project.version));
+                    self.active_project_row(ui, i, &mut action);
+                }
+
+                if !archived_indices.is_empty() {
+                    ui.add_space(8.0);
+                    if has_active {
+                        ui.add(egui::Separator::default().spacing(6.0));
                     }
-                    ui.horizontal(|ui| {
-                        // ui.checkbox(&mut self.checked[i], name);
-                        ui.label(name);
-                        let path_width = (ui.available_width() - 450.0).max(40.0);
-                        ui.allocate_ui(Vec2::new(path_width, 20.0), |ui| {
-                            ui.add(egui::Label::new(RichText::new(format!("({})", project.path)).small().weak()).truncate());
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            // right-to-left: the last button added sits furthest left
-                            if colored_button(ui, "WebStorm", WEBSTORM, 82.0).clicked() {
-                                action = Some(RowAction::WebStorm(i));
+                    let header = RichText::new(format!("Archived ({})", archived_indices.len())).strong().weak();
+                    egui::CollapsingHeader::new(header).id_salt("archived_projects").default_open(false).show(ui, |ui| {
+                        let now = util::now_unix();
+                        for (row_idx, &i) in archived_indices.iter().enumerate() {
+                            let project = &self.projects[i];
+                            if row_idx > 0 {
+                                ui.add(egui::Separator::default().spacing(2.0));
                             }
-                            if colored_button(ui, "Run", PURPLE, 50.0).clicked() {
-                                action = Some(RowAction::Run(i));
+                            let mut name = util::format_name_from_path(&project.path);
+                            if project.version != "latest" {
+                                name.push_str(&format!(" (v{})", project.version));
                             }
-                            if colored_button(ui, "Push", ORANGE, 50.0).clicked() {
-                                action = Some(RowAction::Push(i));
-                            }
-                            if ui.add(egui::Button::new("Edit").min_size(Vec2::new(50.0, 24.0))).clicked() {
-                                action = Some(RowAction::Edit(i));
-                            }
-                            if colored_button(ui, "Del", RED, 50.0).clicked() {
-                                action = Some(RowAction::Delete(i));
-                            }
-                            let cloning = self.cloning.contains(&project.path);
-                            let label = if cloning { "Cloning..." } else { "Clone Ulang" };
-                            let button = colored(label, GREEN).min_size(Vec2::new(100.0, 24.0));
-                            if ui.add_enabled(!cloning, button).clicked() {
-                                action = Some(RowAction::Clone(i));
-                            }
-                        });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).weak());
+                                if let Some(age) = util::format_inactive_age(project.archived_at, now) {
+                                    ui.label(RichText::new(format!("[archived {age}]")).small().weak());
+                                } else if let Some(age) = util::format_inactive_age(project.last_touched, now) {
+                                    ui.label(RichText::new(format!("[{age}]")).small().weak());
+                                }
+                                let path_width = (ui.available_width() - 160.0).max(40.0);
+                                ui.allocate_ui(Vec2::new(path_width, 20.0), |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(format!("({})", project.path)).small().weak())
+                                            .truncate(),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if colored_button(ui, "Del", RED, 50.0).clicked() {
+                                        action = Some(RowAction::Delete(i));
+                                    }
+                                    if colored_button(ui, "Restore", GREEN, 64.0).clicked() {
+                                        action = Some(RowAction::Restore(i));
+                                    }
+                                });
+                            });
+                        }
                     });
                 }
             });
@@ -289,8 +911,77 @@ impl AspmApp {
             Some(RowAction::Push(i)) => self.start_push(i),
             Some(RowAction::Run(i)) => self.open_run_dialog(i),
             Some(RowAction::WebStorm(i)) => self.open_in_webstorm(i),
+            Some(RowAction::Archive(i)) => self.archive_project(i),
+            Some(RowAction::Restore(i)) => self.restore_project(i),
+            Some(RowAction::TogglePin(i)) => self.toggle_pin(i),
             None => {}
         }
+    }
+
+    fn active_project_row(&self, ui: &mut egui::Ui, i: usize, action: &mut Option<RowAction>) {
+        let project = &self.projects[i];
+        let mut name = util::format_name_from_path(&project.path);
+        if project.version != "latest" {
+            name.push_str(&format!(" (v{})", project.version));
+        }
+        ui.horizontal(|ui| {
+            let pin_resp = if project.pinned {
+                colored_button(ui, "Pinned", TEAL, 56.0)
+                    .on_hover_text("Pinned to top & excluded from archive. Click to unpin.")
+            } else {
+                ui.add(egui::Button::new("Pin").min_size(Vec2::new(56.0, 24.0)))
+                    .on_hover_text("Pin script to top & exclude from archive")
+            };
+            if pin_resp.clicked() {
+                *action = Some(RowAction::TogglePin(i));
+            }
+            if project.pinned {
+                ui.label(RichText::new(name).strong());
+            } else {
+                ui.label(name);
+            }
+            let path_width = (ui.available_width() - 510.0).max(40.0);
+            ui.allocate_ui(Vec2::new(path_width, 20.0), |ui| {
+                ui.add(egui::Label::new(RichText::new(format!("({})", project.path)).small().weak()).truncate());
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // right-to-left: the last button added sits furthest left
+                if colored_button(ui, "WebStorm", WEBSTORM, 82.0).clicked() {
+                    *action = Some(RowAction::WebStorm(i));
+                }
+                if colored_button(ui, "Run", PURPLE, 50.0).clicked() {
+                    *action = Some(RowAction::Run(i));
+                }
+                if colored_button(ui, "Push", ORANGE, 50.0).clicked() {
+                    *action = Some(RowAction::Push(i));
+                }
+                if ui.add(egui::Button::new("Edit").min_size(Vec2::new(50.0, 24.0))).clicked() {
+                    *action = Some(RowAction::Edit(i));
+                }
+                if colored_button(ui, "Del", RED, 50.0).clicked() {
+                    *action = Some(RowAction::Delete(i));
+                }
+                let cloning = self.cloning.contains(&project.path);
+                let archive_resp = ui
+                    .add_enabled(
+                        !cloning && !project.pinned,
+                        egui::Button::new("Archive").min_size(Vec2::new(58.0, 24.0)),
+                    )
+                    .on_disabled_hover_text(if project.pinned {
+                        "Pinned scripts cannot be archived"
+                    } else {
+                        "Cannot archive while cloning"
+                    });
+                if archive_resp.clicked() {
+                    *action = Some(RowAction::Archive(i));
+                }
+                let label = if cloning { "Cloning..." } else { "Clone Ulang" };
+                let button = colored(label, GREEN).min_size(Vec2::new(100.0, 24.0));
+                if ui.add_enabled(!cloning, button).clicked() {
+                    *action = Some(RowAction::Clone(i));
+                }
+            });
+        });
     }
 
     fn log_view(&mut self, ui: &mut egui::Ui) {
@@ -313,7 +1004,8 @@ impl AspmApp {
         if !self.cloning.insert(project.path.clone()) {
             return;
         }
-        let preserved = self.preserved.clone();
+        self.touch_project(index);
+        let preserved = self.settings.preserved.clone();
         let n = self.notifier.clone();
         thread::spawn(move || {
             clone_projects(std::slice::from_ref(&project), &preserved, &n);
@@ -349,6 +1041,7 @@ impl AspmApp {
             ));
             return;
         }
+        self.touch_project(index);
         let name = util::format_name_from_path(&path.to_string_lossy());
         let job = PushJob { name, path, script_id: self.projects[index].id.clone() };
         spawn_push(self.notifier.clone(), job, false);
@@ -369,7 +1062,10 @@ impl AspmApp {
         };
         use std::os::windows::process::CommandExt;
         match std::process::Command::new(&webstorm).arg(&path).creation_flags(0x0800_0000).spawn() {
-            Ok(_) => self.notifier.log(format!("Opening in WebStorm: {}", path.display())),
+            Ok(_) => {
+                self.touch_project(index);
+                self.notifier.log(format!("Opening in WebStorm: {}", path.display()));
+            }
             Err(e) => self.messages.push_back(("WebStorm Error".into(), e.to_string())),
         }
     }
@@ -481,14 +1177,23 @@ impl AspmApp {
             self.fetch_info();
             return;
         }
-        if self.projects.iter().any(|p| p.id == script.id) {
-            self.messages.push_back(("Already Added".into(), format!("\"{}\" is already in the project list.", script.name)));
+        if let Some(existing_idx) = self.projects.iter().position(|p| p.id == script.id) {
+            if self.projects[existing_idx].archived {
+                self.restore_project(existing_idx);
+                self.project_dialog = None;
+            } else {
+                self.messages.push_back(("Already Added".into(), format!("\"{}\" is already in the project list.", script.name)));
+            }
             return;
         }
         self.projects.push(Project {
             id: script.id.clone(),
             path: Path::new(DEFAULT_DIR).join(util::to_kebab_case(&script.name)).to_string_lossy().into_owned(),
             version: "latest".into(),
+            archived: false,
+            archived_at: None,
+            pinned: false,
+            last_touched: Some(util::now_unix()),
         });
         self.save_projects();
         self.notifier.log(format!("Added project: {} ({})", script.name, script.id));
@@ -497,7 +1202,19 @@ impl AspmApp {
 
     fn save_project(&mut self) {
         let Some(d) = self.project_dialog.as_ref() else { return };
-        let project = Project { id: d.input.trim().to_string(), path: d.path.trim().to_string(), version: d.version.clone() };
+        let (archived, archived_at, pinned) = d
+            .index
+            .map(|i| (self.projects[i].archived, self.projects[i].archived_at, self.projects[i].pinned))
+            .unwrap_or((false, None, false));
+        let project = Project {
+            id: d.input.trim().to_string(),
+            path: d.path.trim().to_string(),
+            version: d.version.clone(),
+            archived,
+            archived_at,
+            pinned,
+            last_touched: Some(util::now_unix()),
+        };
         if project.id.is_empty() || project.path.is_empty() {
             self.messages.push_back(("Error".into(), "All fields are required".into()));
             return;
@@ -645,17 +1362,50 @@ impl AspmApp {
     // ---- settings ---------------------------------------------------------------------------------
 
     fn settings_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(text) = self.settings_dialog.as_mut() else { return };
+        let Some(d) = self.settings_dialog.as_mut() else { return };
         let (mut save, mut close) = (false, false);
         Modal::new(Id::unique("settings")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.label(RichText::new("Files/folders to keep on Clone Ulang").strong());
             ui.label(RichText::new("One per line, relative to the project folder.\nExamples: .idea, tsconfig.json, docs/notes.txt").weak().small());
-            ui.add(TextEdit::multiline(text).font(TextStyle::Monospace).desired_rows(10).desired_width(f32::INFINITY));
-            ui.add_space(6.0);
+            ui.add(TextEdit::multiline(&mut d.preserved_text).font(TextStyle::Monospace).desired_rows(9).desired_width(f32::INFINITY));
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new("Auto-Archive").strong());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.auto_archive_enabled, "Archive untouched scripts after");
+                ui.add_enabled(
+                    d.auto_archive_enabled,
+                    TextEdit::singleline(&mut d.auto_archive_days).desired_width(48.0),
+                );
+                ui.label("days");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.auto_delete_archived_enabled, "Delete from archive list after");
+                ui.add_enabled(
+                    d.auto_delete_archived_enabled,
+                    TextEdit::singleline(&mut d.auto_delete_archived_days).desired_width(48.0),
+                );
+                ui.label("days");
+            });
+            ui.label(
+                RichText::new(
+                    "Checks ASPM actions and local file modified times. Pinned scripts are excluded. Local folders on disk are never deleted.",
+                )
+                .weak()
+                .small(),
+            );
+
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Reset Default").clicked() {
-                    *text = DEFAULT_PRESERVED.join("\n");
+                    d.preserved_text = DEFAULT_PRESERVED.join("\n");
+                    d.auto_archive_enabled = true;
+                    d.auto_archive_days = DEFAULT_AUTO_ARCHIVE_DAYS.to_string();
+                    d.auto_delete_archived_enabled = true;
+                    d.auto_delete_archived_days = DEFAULT_ARCHIVE_DELETE_DAYS.to_string();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if colored_button(ui, "Save", GREEN, 70.0).clicked() {
@@ -671,7 +1421,7 @@ impl AspmApp {
         if save {
             let mut entries: Vec<String> = Vec::new();
             let mut seen = Vec::new();
-            for line in text.lines() {
+            for line in d.preserved_text.lines() {
                 let entry = line.trim();
                 let key = clean::normalize_entry(entry);
                 if !entry.is_empty() && !seen.contains(&key) {
@@ -684,10 +1434,42 @@ impl AspmApp {
                 self.messages.push_back(("Error".into(), ".clasp.json can't be kept: clasp clone fails if it already exists.".into()));
                 return;
             }
-            match config::save_preserved(&entries) {
+            let days = match d.auto_archive_days.trim().parse::<u32>() {
+                Ok(n) if n >= 1 => n,
+                _ if !d.auto_archive_enabled => self.settings.auto_archive_days.max(1),
+                _ => {
+                    self.messages.push_back((
+                        "Error".into(),
+                        "Auto-archive duration must be a whole number of at least 1 day.".into(),
+                    ));
+                    return;
+                }
+            };
+            let delete_days = match d.auto_delete_archived_days.trim().parse::<u32>() {
+                Ok(n) if n >= 1 => n,
+                _ if !d.auto_delete_archived_enabled => self.settings.auto_delete_archived_days.max(1),
+                _ => {
+                    self.messages.push_back((
+                        "Error".into(),
+                        "Auto-delete archive duration must be a whole number of at least 1 day.".into(),
+                    ));
+                    return;
+                }
+            };
+            let new_settings = Settings {
+                preserved: entries,
+                auto_archive_enabled: d.auto_archive_enabled,
+                auto_archive_days: days,
+                auto_delete_archived_enabled: d.auto_delete_archived_enabled,
+                auto_delete_archived_days: delete_days,
+            };
+            match config::save_settings(&new_settings) {
                 Ok(()) => {
-                    self.preserved = entries;
+                    self.settings = new_settings;
                     self.settings_dialog = None;
+                    self.purge_expired_archived();
+                    self.schedule_auto_archive_check();
+                    self.broadcast_state();
                 }
                 Err(e) => self.messages.push_back(("Error".into(), format!("Could not save settings:\n{e}"))),
             }
@@ -767,8 +1549,9 @@ impl AspmApp {
                 return;
             }
             let hint = d.functions.iter().find(|(n, _)| *n == name).map(|(_, f)| f.clone()).unwrap_or_default();
-            let (reload, project) = (d.reload, self.projects[d.index].clone());
+            let (index, reload, project) = (d.index, d.reload, self.projects[d.index].clone());
             if self.run_function(&project, &name, &hint, reload) {
+                self.touch_project(index);
                 self.run_dialog = None;
             }
         } else if close {
@@ -776,32 +1559,41 @@ impl AspmApp {
         }
     }
 
-    fn run_function(&mut self, project: &Project, name: &str, file_hint: &str, reload: bool) -> bool {
+    fn dispatch_run(&mut self, project: &Project, name: &str, file_hint: &str, reload: bool) -> Result<(), (&'static str, String)> {
         let Some(target) = self.bridge.as_ref().and_then(|b| b.pick(&project.id)) else {
-            self.messages.push_back((
-                "Chrome Not Connected".into(),
+            return Err((
+                "Chrome Not Connected",
                 "No Chrome with the ASPM Bridge extension is connected.\n\n\
                  Load the chrome-extension folder in chrome://extensions (Developer mode > Load unpacked) \
                  and keep Chrome open."
                     .into(),
             ));
-            return false;
         };
         let request_id = format!("{:08x}", rand_u32());
         let label = format!("{} > {name}()", util::format_name_from_path(&project.path));
         let msg = json!({"type": "run", "id": request_id, "scriptId": project.id, "functionName": name,
                          "fileHint": file_hint, "reload": reload});
         if !target.send(&msg) {
-            self.messages.push_back(("Chrome Bridge Error".into(), "Chrome disconnected".into()));
-            return false;
+            return Err(("Chrome Bridge Error", "Chrome disconnected".into()));
         }
         let where_ = if target.has_tab { "in its open tab" } else { "(opening the editor tab)" };
         self.notifier.log(format!("\n> Running {label} in Chrome {where_}..."));
         self.pending_runs.insert(request_id, (label, target.client_id));
-        true
+        Ok(())
+    }
+
+    fn run_function(&mut self, project: &Project, name: &str, file_hint: &str, reload: bool) -> bool {
+        match self.dispatch_run(project, name, file_hint, reload) {
+            Ok(()) => true,
+            Err((title, body)) => {
+                self.messages.push_back((title.into(), body));
+                false
+            }
+        }
     }
 
     fn on_bridge_clients(&mut self, ids: &[u64]) {
+        self.chrome_clients = ids.len();
         self.bridge_status = if ids.is_empty() {
             ("Chrome: not connected".into(), Color32::GRAY)
         } else {
@@ -814,6 +1606,7 @@ impl AspmApp {
                 self.notifier.log(format!("FAILED: {label}: Chrome disconnected before reporting a result."));
             }
         }
+        self.broadcast_state();
     }
 
     /// After a push, editor tabs still show the old code; ask every Chrome to reload them.
@@ -845,11 +1638,14 @@ impl AspmApp {
                     let detail = Some(text("message")).filter(|m| !m.is_empty()).unwrap_or("A dialog is waiting in the editor.".into());
                     self.notifier.log(format!("[{label}] Waiting for your confirmation in Chrome: {detail}"));
                     ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
-                    self.messages.push_back((
-                        "Confirm in Chrome".into(),
-                        format!("{label} needs your confirmation in Chrome (e.g. authorizing the script).\n\n{detail}\n\n\
-                                 The run continues once you confirm there."),
-                    ));
+                    let body = format!(
+                        "{label} needs your confirmation in Chrome (e.g. authorizing the script).\n\n{detail}\n\n\
+                         The run continues once you confirm there."
+                    );
+                    if let Some(bridge) = &self.bridge {
+                        bridge.broadcast_to_peers(&json!({"type": "notice", "title": "Confirm in Chrome", "body": body}));
+                    }
+                    self.messages.push_back(("Confirm in Chrome".into(), body));
                 }
                 "needs_file" => {
                     let detail = text("message");
@@ -960,7 +1756,14 @@ impl AspmApp {
             answer = Some(false);
         }
         let Some(yes) = answer else { return };
-        let (job, prompt) = self.push_prompt.take().unwrap();
+        self.resolve_push_prompt(yes);
+    }
+
+    fn resolve_push_prompt(&mut self, yes: bool) {
+        let Some((job, prompt)) = self.push_prompt.take() else { return };
+        if let Some(bridge) = &self.bridge {
+            bridge.broadcast_to_peers(&json!({"type": "push_prompt_cleared"}));
+        }
         let n = self.notifier.clone();
         if !yes {
             n.log(format!("Push of {} skipped by user.", job.name));
@@ -1006,6 +1809,12 @@ impl eframe::App for AspmApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
+        if (self.settings.auto_archive_enabled || self.settings.auto_delete_archived_enabled)
+            && self.last_archive_check.elapsed() >= ARCHIVE_CHECK_INTERVAL
+        {
+            self.purge_expired_archived();
+            self.schedule_auto_archive_check();
+        }
 
         egui::Panel::bottom("log").resizable(true).default_size(190.0).min_size(80.0).show(ui, |ui| self.log_view(ui));
         egui::Panel::bottom("controls").show(ui, |ui| self.controls(ui));
@@ -1022,6 +1831,35 @@ impl eframe::App for AspmApp {
 
 // ---- helpers -----------------------------------------------------------------------------------------
 
+/// Removes archived (non-pinned) projects that have remained in the archive list strictly longer than `max_days`.
+/// Legacy archived projects lacking `archived_at` are seeded with `now` rather than deleted immediately.
+fn purge_expired_archived_projects(projects: &mut Vec<Project>, now: i64, max_days: u32) -> (Vec<String>, bool) {
+    if max_days == 0 {
+        return (Vec::new(), false);
+    }
+    let mut removed_names = Vec::new();
+    let mut changed = false;
+    projects.retain_mut(|p| {
+        if !p.archived || p.pinned {
+            return true;
+        }
+        match p.archived_at {
+            Some(ts) if util::is_stale(ts, now, max_days) => {
+                removed_names.push(util::format_name_from_path(&p.path));
+                changed = true;
+                false
+            }
+            Some(_) => true,
+            None => {
+                p.archived_at = Some(now);
+                changed = true;
+                true
+            }
+        }
+    });
+    (removed_names, changed)
+}
+
 fn colored(text: &str, fill: Color32) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill)
 }
@@ -1030,15 +1868,33 @@ fn colored_button(ui: &mut egui::Ui, text: &str, fill: Color32, width: f32) -> e
     ui.add(colored(text, fill).min_size(Vec2::new(width, 24.0)))
 }
 
+fn suggested_project_path(title: &str, version: &str) -> String {
+    if title.trim().is_empty() {
+        return String::new();
+    }
+    let mut folder = util::to_kebab_case(title);
+    if !version.is_empty() && version != "latest" {
+        folder.push_str(&format!("-v{version}"));
+    }
+    Path::new(DEFAULT_DIR).join(folder).to_string_lossy().into_owned()
+}
+
+fn log_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 fn update_path(d: &mut ProjectDialog) {
-    if d.title.trim().is_empty() {
-        return;
+    let suggested = suggested_project_path(&d.title, &d.version);
+    if !suggested.is_empty() {
+        d.path = suggested;
     }
-    let mut folder = util::to_kebab_case(&d.title);
-    if d.version != "latest" {
-        folder.push_str(&format!("-v{}", d.version));
-    }
-    d.path = Path::new(DEFAULT_DIR).join(folder).to_string_lossy().into_owned();
 }
 
 /// Version descriptions as one bullet per sentence.
@@ -1183,6 +2039,42 @@ fn clone_projects(projects: &[Project], preserved: &[String], n: &Notifier) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn purge_expired_archived_respects_duration_pins_and_legacy_seed() {
+        let now = 10_000_000;
+        let day = util::SECS_PER_DAY;
+        let mk = |name: &str, archived: bool, pinned: bool, archived_at: Option<i64>| Project {
+            id: name.into(),
+            path: format!(r"D:\p\{name}"),
+            version: "latest".into(),
+            archived,
+            archived_at,
+            pinned,
+            last_touched: Some(now - 60 * day),
+        };
+        let mut projects = vec![
+            mk("active-old", false, false, None),
+            mk("pinned-corrupt", true, true, Some(now - 90 * day)),
+            mk("archived-fresh", true, false, Some(now - 10 * day)),
+            mk("archived-exact", true, false, Some(now - 30 * day)),
+            mk("archived-expired", true, false, Some(now - 30 * day - 1)),
+            mk("archived-legacy", true, false, None),
+        ];
+
+        let (removed, changed) = purge_expired_archived_projects(&mut projects, now, 30);
+        assert!(changed);
+        assert_eq!(removed, vec!["Archived Expired"]);
+        let remaining: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(remaining, vec!["active-old", "pinned-corrupt", "archived-fresh", "archived-exact", "archived-legacy"]);
+        // Legacy archived item was seeded with `now`
+        assert_eq!(projects.last().unwrap().archived_at, Some(now));
+
+        // 0 disables purging
+        let (removed0, changed0) = purge_expired_archived_projects(&mut projects, now + 100 * day, 0);
+        assert!(removed0.is_empty());
+        assert!(!changed0);
+    }
+
     /// Real clasp: needs `clasp login`. cargo test live_clone -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1203,7 +2095,15 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let n = Notifier { tx, ctx: egui::Context::default() };
-        let project = Project { id: id.into(), path: dir.to_string_lossy().into_owned(), version: "latest".into() };
+        let project = Project {
+            id: id.into(),
+            path: dir.to_string_lossy().into_owned(),
+            version: "latest".into(),
+            archived: false,
+            archived_at: None,
+            pinned: false,
+            last_touched: None,
+        };
         clone_projects(&[project], &config::DEFAULT_PRESERVED.map(String::from), &n);
 
         let log: String = rx.try_iter().filter_map(|e| if let AppEvent::Log(l) = e { Some(l) } else { None }).collect();

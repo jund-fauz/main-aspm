@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,6 +16,8 @@ use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::{Message, WebSocket};
 
 pub const PORT: u16 = 47821; // must match PORT in chrome-extension/background.js
+pub const IDE_CLIENT_HEADER: &str = "x-aspm-client";
+pub const IDE_CLIENT_VALUE: &str = "webstorm";
 const PING_INTERVAL: Duration = Duration::from_secs(20); // keeps the extension's service worker awake
 
 pub enum BridgeEvent {
@@ -22,6 +25,10 @@ pub enum BridgeEvent {
     Clients(Vec<u64>),
     /// A progress/result message from one of them
     Message(Value),
+    /// A local IDE plugin (e.g. WebStorm) connected and needs the initial state snapshot
+    PeerConnected(u64),
+    /// A JSON command from a connected IDE plugin
+    PeerCommand { peer_id: u64, msg: Value },
 }
 
 struct Client {
@@ -32,9 +39,15 @@ struct Client {
     connected_at: Instant,
 }
 
+struct Peer {
+    id: u64,
+    outbox: Sender<String>,
+}
+
 #[derive(Clone)]
 pub struct Bridge {
     clients: Arc<Mutex<Vec<Client>>>,
+    peers: Arc<Mutex<Vec<Peer>>>,
 }
 
 pub struct Target {
@@ -53,7 +66,10 @@ impl Bridge {
     /// Fails if the port is already taken (e.g. a second copy of the app).
     pub fn start(port: u16, events: Sender<BridgeEvent>, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
-        let bridge = Bridge { clients: Arc::new(Mutex::new(Vec::new())) };
+        let bridge = Bridge {
+            clients: Arc::new(Mutex::new(Vec::new())),
+            peers: Arc::new(Mutex::new(Vec::new())),
+        };
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let server = bridge.clone();
         thread::spawn(move || {
@@ -104,11 +120,18 @@ impl Bridge {
             _ => return,
         }
 
-        // Browsers always send Origin and web pages can't fake it, so only the
-        // extension (not any website open in the browser) can talk to the app.
-        let check_origin = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        // Browsers always send Origin and web pages can't fake it, nor set custom WS headers.
+        // Accept Chrome extensions (Origin: chrome-extension://...) or local IDE plugins (no Origin + X-ASPM-Client).
+        let is_peer = Arc::new(AtomicBool::new(false));
+        let is_peer_cb = is_peer.clone();
+        let check_origin = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
             let origin = req.headers().get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
             if origin.starts_with("chrome-extension://") {
+                Ok(resp)
+            } else if origin.is_empty()
+                && req.headers().get(IDE_CLIENT_HEADER).and_then(|v| v.to_str().ok()) == Some(IDE_CLIENT_VALUE)
+            {
+                is_peer_cb.store(true, Ordering::Relaxed);
                 Ok(resp)
             } else {
                 let mut err = ErrorResponse::new(Some("Forbidden".into()));
@@ -118,6 +141,11 @@ impl Bridge {
         };
         let Ok(mut ws) = tungstenite::accept_hdr(stream, check_origin) else { return };
         if ws.get_mut().set_nonblocking(true).is_err() {
+            return;
+        }
+
+        if is_peer.load(Ordering::Relaxed) {
+            self.serve_peer(&mut ws, id, &events, &*wake);
             return;
         }
 
@@ -137,6 +165,84 @@ impl Bridge {
         self.clients.lock().unwrap().retain(|c| c.id != id);
         let _ = events.send(BridgeEvent::Clients(self.client_ids()));
         wake();
+    }
+
+    pub fn send_to_peer(&self, peer_id: u64, msg: &Value) {
+        let text = msg.to_string();
+        if let Some(peer) = self.peers.lock().unwrap().iter().find(|p| p.id == peer_id) {
+            let _ = peer.outbox.send(text);
+        }
+    }
+
+    pub fn broadcast_to_peers(&self, msg: &Value) {
+        let peers = self.peers.lock().unwrap();
+        if peers.is_empty() {
+            return;
+        }
+        let text = msg.to_string();
+        for peer in peers.iter() {
+            let _ = peer.outbox.send(text.clone());
+        }
+    }
+
+    fn serve_peer(
+        &self,
+        ws: &mut WebSocket<TcpStream>,
+        peer_id: u64,
+        events: &Sender<BridgeEvent>,
+        wake: &(dyn Fn() + Send + Sync),
+    ) {
+        let (outbox, inbox) = mpsc::channel();
+        self.peers.lock().unwrap().push(Peer { id: peer_id, outbox });
+        let _ = events.send(BridgeEvent::PeerConnected(peer_id));
+        wake();
+
+        let mut last_ping = Instant::now();
+        loop {
+            let mut busy = false;
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    busy = true;
+                    if let Ok(msg) = serde_json::from_str::<Value>(text.as_str()) {
+                        if msg["cmd"].as_str() == Some("ping") {
+                            self.send_to_peer(peer_id, &json!({"type": "pong"}));
+                        } else {
+                            let _ = events.send(BridgeEvent::PeerCommand { peer_id, msg });
+                            wake();
+                        }
+                    }
+                }
+                Ok(Message::Close(_)) => break,
+                Ok(_) => busy = true,
+                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            let mut outgoing: Vec<String> = inbox.try_iter().collect();
+            if last_ping.elapsed() >= PING_INTERVAL {
+                outgoing.push(json!({"type": "ping"}).to_string());
+                last_ping = Instant::now();
+            }
+            for text in outgoing {
+                busy = true;
+                match ws.send(Message::text(text)) {
+                    Ok(()) => {}
+                    Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        self.peers.lock().unwrap().retain(|p| p.id != peer_id);
+                        return;
+                    }
+                }
+            }
+            match ws.flush() {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            if !busy {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        self.peers.lock().unwrap().retain(|p| p.id != peer_id);
     }
 
     fn client_loop(
@@ -328,6 +434,40 @@ mod tests {
         thread::sleep(Duration::from_millis(400));
         let last = rx.try_iter().filter_map(|e| if let BridgeEvent::Clients(ids) = e { Some(ids) } else { None }).last();
         assert_eq!(last, Some(vec![id_a]));
+
+        // IDE peer: connects with X-ASPM-Client header, emits PeerConnected & PeerCommand, receives send_to_peer
+        let mut req = format!("ws://127.0.0.1:{port}").into_client_request().unwrap();
+        req.headers_mut().insert(IDE_CLIENT_HEADER, IDE_CLIENT_VALUE.parse().unwrap());
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (mut peer, _) = tungstenite::client(req, stream).unwrap();
+        peer.get_mut().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        thread::sleep(Duration::from_millis(200));
+
+        let peer_id = rx
+            .try_iter()
+            .find_map(|e| if let BridgeEvent::PeerConnected(pid) = e { Some(pid) } else { None })
+            .expect("PeerConnected event");
+
+        send(&mut peer, json!({"cmd": "ping"}));
+        let pong: Value = serde_json::from_str(peer.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(pong, json!({"type": "pong"}));
+
+        send(&mut peer, json!({"cmd": "push", "id": "S1"}));
+        thread::sleep(Duration::from_millis(200));
+        let got_cmd = rx
+            .try_iter()
+            .find_map(|e| if let BridgeEvent::PeerCommand { peer_id: p, msg } = e { Some((p, msg)) } else { None })
+            .expect("PeerCommand event");
+        assert_eq!(got_cmd, (peer_id, json!({"cmd": "push", "id": "S1"})));
+
+        bridge.send_to_peer(peer_id, &json!({"type": "state", "ok": true}));
+        let reply: Value = loop {
+            let v: Value = serde_json::from_str(peer.read().unwrap().to_text().unwrap()).unwrap();
+            if v["type"] != "ping" {
+                break v;
+            }
+        };
+        assert_eq!(reply, json!({"type": "state", "ok": true}));
     }
 
     /// Manual: keeps a server on the real port so a real Chrome can connect.

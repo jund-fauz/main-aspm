@@ -2,8 +2,8 @@
 1 ICON "aspm.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,0,4,0
-PRODUCTVERSION 1,0,4,0
+FILEVERSION 1,2,1,0
+PRODUCTVERSION 1,2,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "JundFauz"
       VALUE "FileDescription", "Apps Script Project Manager"
-      VALUE "FileVersion", "1.0.4.0"
+      VALUE "FileVersion", "1.2.1.0"
       VALUE "InternalName", "aspm"
       VALUE "OriginalFilename", "aspm.exe"
       VALUE "ProductName", "ASPM"
-      VALUE "ProductVersion", "1.0.4.0"
+      VALUE "ProductVersion", "1.2.1.0"
     END
   END
   BLOCK "VarFileInfo"
