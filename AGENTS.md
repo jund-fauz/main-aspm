@@ -9,9 +9,9 @@
 clone, push, dan run project Google Apps Script menggunakan
 [clasp](https://github.com/google/clasp).
 
-- **Tech stack**: Rust (edition 2024) + [egui](https://github.com/emilk/egui) via
-  `eframe` (renderer `glow`), single-instance native Windows.
-- **UI**: murni Rust/egui, tidak ada HTML/webview di sisi app.
+- **Tech stack**: Rust (edition 2024) + native WinUI 3 via
+  [`windows-reactor`](https://crates.io/crates/windows-reactor), single-instance native Windows.
+- **UI**: deklaratif murni Rust/WinUI 3 (`windows-reactor`), tidak ada HTML/webview atau XAML di sisi app.
 - **Integrasi Chrome**: fitur **Run** berjalan lewat
   [ASPM Bridge extension](chrome-extension/README.md) (WebSocket `tungstenite`).
 
@@ -25,8 +25,8 @@ Fitur utama per project:
 
 ## Struktur Source
 
-- `src/main.rs` — entry point + setup `eframe`.
-- `src/app.rs` — UI utama dan state aplikasi.
+- `src/main.rs` — entry point + setup `windows-reactor`.
+- `src/app.rs` — UI utama (komponen `windows-reactor`) dan state aplikasi.
 - `src/clasp.rs` — wrapper pemanggilan CLI `clasp`.
 - `src/config.rs` — baca/tulis config & settings.
 - `src/clean.rs` — logika Clone Ulang (mempertahankan file settings).

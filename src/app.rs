@@ -1,32 +1,62 @@
-//! The main window and its dialogs.
+//! The main window and its dialogs, built declaratively on WinUI 3 via `windows-reactor`.
 
 use crate::bridge::{self, Bridge, BridgeEvent};
-use crate::config::{self, DEFAULT_ARCHIVE_DELETE_DAYS, DEFAULT_AUTO_ARCHIVE_DAYS, DEFAULT_PRESERVED, Project, Settings};
-use crate::util::{self, DEFAULT_DIR, Script};
-use crate::{clasp, clean};
-use eframe::egui::{
-    self, Align, Color32, Id, Layout, Modal, RichText, ScrollArea, TextEdit, TextStyle, UserAttentionType, Vec2,
-    ViewportCommand,
+use crate::config::{
+    self, DEFAULT_ARCHIVE_DELETE_DAYS, DEFAULT_AUTO_ARCHIVE_DAYS, DEFAULT_PRESERVED, Project,
+    Settings,
 };
+use crate::util::{self, DEFAULT_DIR, Script};
+use crate::{clasp, clean, single_instance};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use windows_reactor::*;
 
 const ARCHIVE_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
+const BG_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 
-const BLUE: Color32 = Color32::from_rgb(0x34, 0x98, 0xdb);
-const GREEN: Color32 = Color32::from_rgb(0x2e, 0xcc, 0x71);
-const RED: Color32 = Color32::from_rgb(0xe7, 0x4c, 0x3c);
-const ORANGE: Color32 = Color32::from_rgb(0xf3, 0x9c, 0x12);
-const PURPLE: Color32 = Color32::from_rgb(0x8e, 0x44, 0xad);
-const WEBSTORM: Color32 = Color32::from_rgb(0x08, 0x7c, 0xfa);
-const OK_GREEN: Color32 = Color32::from_rgb(0x27, 0xae, 0x60);
-const TEAL: Color32 = Color32::from_rgb(0x16, 0xa0, 0x85);
+const BLUE: Color = Color::rgb(0x29, 0x80, 0xb9);
+const BLUE_HOVER: Color = Color::rgb(0x34, 0x98, 0xdb);
+const BLUE_PRESS: Color = Color::rgb(0x1f, 0x66, 0x94);
 
-enum AppEvent {
+const GREEN: Color = Color::rgb(0x27, 0xae, 0x60);
+const GREEN_HOVER: Color = Color::rgb(0x2e, 0xcc, 0x71);
+const GREEN_PRESS: Color = Color::rgb(0x1e, 0x84, 0x49);
+
+const RED: Color = Color::rgb(0xc0, 0x39, 0x2b);
+const RED_HOVER: Color = Color::rgb(0xe7, 0x4c, 0x3c);
+const RED_PRESS: Color = Color::rgb(0x96, 0x2d, 0x22);
+
+const ORANGE: Color = Color::rgb(0xd6, 0x89, 0x10);
+const ORANGE_HOVER: Color = Color::rgb(0xf3, 0x9c, 0x12);
+const ORANGE_PRESS: Color = Color::rgb(0xb9, 0x77, 0x0e);
+
+const PURPLE: Color = Color::rgb(0x8e, 0x44, 0xad);
+const PURPLE_HOVER: Color = Color::rgb(0x9b, 0x59, 0xb6);
+const PURPLE_PRESS: Color = Color::rgb(0x70, 0x36, 0x88);
+
+const WEBSTORM: Color = Color::rgb(0x08, 0x7c, 0xfa);
+const WEBSTORM_HOVER: Color = Color::rgb(0x2d, 0x92, 0xff);
+const WEBSTORM_PRESS: Color = Color::rgb(0x06, 0x62, 0xc7);
+
+const TEAL: Color = Color::rgb(0x16, 0xa0, 0x85);
+const TEAL_HOVER: Color = Color::rgb(0x1a, 0xbc, 0x9c);
+const TEAL_PRESS: Color = Color::rgb(0x11, 0x7a, 0x65);
+
+const OK_GREEN: Color = Color::rgb(0x27, 0xae, 0x60);
+const STATUS_GRAY: Color = Color::rgb(0x70, 0x70, 0x70);
+const WHITE: Color = Color::rgb(0xff, 0xff, 0xff);
+
+pub(crate) enum BgEvent {
+    App(AppEvent),
+    Bridge(BridgeEvent),
+}
+
+pub(crate) enum AppEvent {
     Log(String),
     Message(String, String),
     CloneFinished(String), // project path
@@ -34,22 +64,30 @@ enum AppEvent {
     PushPrompt(PushJob, clasp::PushPrompt),
     Fetched { generation: u64, title: String, versions: clasp::Versions },
     Searched { generation: u64, result: Result<Vec<Script>, String> },
-    PeerFetched { peer_id: u64, req_id: String, script_id: String, title: String, versions: clasp::Versions },
+    PeerFetched {
+        peer_id: u64,
+        req_id: String,
+        script_id: String,
+        title: String,
+        versions: clasp::Versions,
+    },
     PeerSearched { peer_id: u64, req_id: String, result: Result<Vec<Script>, String> },
-    AutoArchiveChecked { generation: u64, now: i64, updates: Vec<(String, String, util::InactivityStatus)> },
+    AutoArchiveChecked {
+        generation: u64,
+        now: i64,
+        updates: Vec<(String, String, util::InactivityStatus)>,
+    },
 }
 
-/// Cloneable handle for background threads to talk to the UI.
+/// Cloneable handle for background threads to send events to the UI component.
 #[derive(Clone)]
 struct Notifier {
-    tx: Sender<AppEvent>,
-    ctx: egui::Context,
+    tx: Sender<BgEvent>,
 }
 
 impl Notifier {
     fn send(&self, event: AppEvent) {
-        let _ = self.tx.send(event);
-        self.ctx.request_repaint();
+        let _ = self.tx.send(BgEvent::App(event));
     }
     fn log(&self, message: impl AsRef<str>) {
         self.send(AppEvent::Log(format!("{} {}\n", util::timestamp(), message.as_ref())));
@@ -85,7 +123,7 @@ struct RunDialog {
 
 /// One `clasp push` request, kept so it can be re-run after the user answers a prompt.
 #[derive(Clone)]
-struct PushJob {
+pub(crate) struct PushJob {
     name: String,
     path: PathBuf,
     script_id: String,
@@ -99,36 +137,93 @@ struct SettingsDialog {
     auto_delete_archived_days: String,
 }
 
-#[derive(Clone, Copy)]
-enum RowAction {
-    Delete(usize),
-    Edit(usize),
-    Clone(usize),
-    Push(usize),
-    Run(usize),
-    WebStorm(usize),
-    Archive(usize),
-    Restore(usize),
-    TogglePin(usize),
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ActiveModal {
+    None,
+    Message,
+    PushPrompt,
+    DeleteConfirm,
+    SearchMatch,
+    Project,
+    Settings,
+    Run,
 }
 
-pub struct AspmApp {
+pub(crate) enum Msg {
+    BgBatch(Vec<BgEvent>),
+    ArchiveCheckTick,
+    PumpStopped,
+    ColorSchemeChanged(ColorScheme),
+
+    // Main window
+    OpenAddProject,
+    OpenSettings,
+    ClearLog,
+    SetPinnedExpanded(bool),
+    SetArchivedExpanded(bool),
+
+    // Per-row actions
+    CloneProject(usize),
+    ArchiveProject(usize),
+    RestoreProject(usize),
+    RequestDeleteProject(usize),
+    EditProject(usize),
+    PushProject(usize),
+    OpenRunProject(usize),
+    OpenWebStorm(usize),
+    TogglePin(usize),
+
+    // Project dialog
+    ProjectInputChanged(String),
+    ProjectFetchInfo,
+    ProjectTitleChanged(String),
+    ProjectVersionSelected(Option<usize>),
+    ProjectPathChanged(String),
+    ProjectDialogClosed(ContentDialogResult),
+
+    // Title search match dialog
+    SearchMatchSelected(Option<usize>),
+    SearchMatchClosed(ContentDialogResult),
+
+    // Settings dialog
+    SettingsPreservedChanged(String),
+    SettingsAutoArchiveToggled(bool),
+    SettingsAutoArchiveDaysChanged(String),
+    SettingsAutoDeleteToggled(bool),
+    SettingsAutoDeleteDaysChanged(String),
+    SettingsResetDefault,
+    SettingsDialogClosed(ContentDialogResult),
+
+    // Run dialog
+    RunNameChanged(String),
+    RunFunctionPicked(Option<usize>),
+    RunReloadToggled(bool),
+    RunDialogClosed(ContentDialogResult),
+
+    // Small modals
+    DeleteConfirmClosed(ContentDialogResult),
+    PushPromptClosed(ContentDialogResult),
+    PushPromptOpenUrl,
+    MessageClosed,
+}
+
+pub(crate) struct AspmApp {
     projects: Vec<Project>,
-    // Multi-select clone is disabled for now; Clone Ulang is per project row.
-    // checked: Vec<bool>,
     settings: Settings,
     log: String,
     notifier: Notifier,
-    events: Receiver<AppEvent>,
+    bg_rx: Arc<Mutex<Receiver<BgEvent>>>,
     bridge: Option<Bridge>,
-    bridge_events: Receiver<BridgeEvent>,
-    bridge_status: (String, Color32),
+    bridge_status: (String, Color),
     chrome_clients: usize,
     pending_runs: HashMap<String, (String, u64)>, // request id -> (label, client id)
-    cloning: HashSet<String>, // paths of projects being re-cloned
+    cloning: HashSet<String>,                     // paths of projects being re-cloned
     generation: u64,
     archive_generation: u64,
     last_archive_check: Instant,
+    color_scheme: ColorScheme,
+    pinned_expanded: bool,
+    archived_expanded: bool,
     project_dialog: Option<ProjectDialog>,
     settings_dialog: Option<SettingsDialog>,
     run_dialog: Option<RunDialog>,
@@ -137,23 +232,24 @@ pub struct AspmApp {
     messages: VecDeque<(String, String)>,
 }
 
-impl AspmApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        ctx.set_theme(egui::ThemePreference::Light);
-        ctx.global_style_mut(|style| {
-            for (text_style, size) in [(TextStyle::Body, 14.0), (TextStyle::Button, 14.0), (TextStyle::Monospace, 12.5)] {
-                if let Some(font) = style.text_styles.get_mut(&text_style) {
-                    font.size = size;
+impl Component for AspmApp {
+    type Input = ();
+    type Message = Msg;
+
+    fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
+        let notifier = Notifier { tx: bg_tx.clone() };
+        let (bridge_tx, bridge_rx) = mpsc::channel::<BridgeEvent>();
+
+        // Forward BridgeEvent into the unified background event channel.
+        let bridge_forward_tx = bg_tx;
+        thread::spawn(move || {
+            while let Ok(ev) = bridge_rx.recv() {
+                if bridge_forward_tx.send(BgEvent::Bridge(ev)).is_err() {
+                    break;
                 }
             }
-            style.spacing.item_spacing = Vec2::new(6.0, 6.0);
         });
-
-        let (tx, events) = mpsc::channel();
-        let notifier = Notifier { tx, ctx: ctx.clone() };
-        let (bridge_tx, bridge_events) = mpsc::channel();
-        let wake_ctx = ctx.clone();
 
         let mut projects = config::load_projects();
         for p in &mut projects {
@@ -162,22 +258,24 @@ impl AspmApp {
                 p.archived_at = None;
             }
         }
+
         let mut app = Self {
-            // checked: vec![false; projects.len()],
             projects,
             settings: config::load_settings(),
             log: String::new(),
             notifier,
-            events,
+            bg_rx: Arc::new(Mutex::new(bg_rx)),
             bridge: None,
-            bridge_events,
-            bridge_status: ("Chrome: not connected".into(), Color32::GRAY),
+            bridge_status: ("Chrome: not connected".into(), STATUS_GRAY),
             chrome_clients: 0,
             pending_runs: HashMap::new(),
             cloning: HashSet::new(),
             generation: 0,
             archive_generation: 0,
             last_archive_check: Instant::now(),
+            color_scheme: ColorScheme::Light,
+            pinned_expanded: true,
+            archived_expanded: false,
             project_dialog: None,
             settings_dialog: None,
             run_dialog: None,
@@ -187,86 +285,431 @@ impl AspmApp {
         };
 
         // Local server for the ASPM Bridge Chrome extension
-        match Bridge::start(bridge::PORT, bridge_tx, move || wake_ctx.request_repaint()) {
+        match Bridge::start(bridge::PORT, bridge_tx, || {}) {
             Ok(bridge) => app.bridge = Some(bridge),
             Err(e) => {
                 app.bridge_status = (format!("Chrome bridge off (port {} busy)", bridge::PORT), RED);
-                app.notifier.log(format!("Could not start Chrome bridge on port {}: {e}", bridge::PORT));
+                app.notifier
+                    .log(format!("Could not start Chrome bridge on port {}: {e}", bridge::PORT));
             }
         }
+
         app.purge_expired_archived();
         app.schedule_auto_archive_check();
+        app.spawn_bg_pump(context);
         app
+    }
+
+    fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
+        match message {
+            Msg::BgBatch(batch) => {
+                for ev in batch {
+                    match ev {
+                        BgEvent::App(app_ev) => self.handle_app_event(app_ev),
+                        BgEvent::Bridge(bridge_ev) => self.handle_bridge_event(bridge_ev),
+                    }
+                }
+                self.spawn_bg_pump(context);
+            }
+            Msg::ArchiveCheckTick => {
+                if (self.settings.auto_archive_enabled || self.settings.auto_delete_archived_enabled)
+                    && self.last_archive_check.elapsed() >= ARCHIVE_CHECK_INTERVAL
+                {
+                    self.purge_expired_archived();
+                    self.schedule_auto_archive_check();
+                }
+                self.spawn_bg_pump(context);
+            }
+            Msg::PumpStopped => {}
+            Msg::ColorSchemeChanged(scheme) => self.color_scheme = scheme,
+
+            Msg::OpenAddProject => self.open_project_dialog(None),
+            Msg::OpenSettings => {
+                self.settings_dialog = Some(SettingsDialog {
+                    preserved_text: self.settings.preserved.join("\n"),
+                    auto_archive_enabled: self.settings.auto_archive_enabled,
+                    auto_archive_days: self.settings.auto_archive_days.max(1).to_string(),
+                    auto_delete_archived_enabled: self.settings.auto_delete_archived_enabled,
+                    auto_delete_archived_days: self
+                        .settings
+                        .auto_delete_archived_days
+                        .max(1)
+                        .to_string(),
+                });
+            }
+            Msg::ClearLog => self.log.clear(),
+            Msg::SetPinnedExpanded(expanded) => self.pinned_expanded = expanded,
+            Msg::SetArchivedExpanded(expanded) => self.archived_expanded = expanded,
+
+            Msg::CloneProject(i) => {
+                if i < self.projects.len() {
+                    self.start_clone(i);
+                }
+            }
+            Msg::ArchiveProject(i) => {
+                if i < self.projects.len() {
+                    self.archive_project(i);
+                }
+            }
+            Msg::RestoreProject(i) => {
+                if i < self.projects.len() {
+                    self.restore_project(i);
+                }
+            }
+            Msg::RequestDeleteProject(i) => {
+                if i < self.projects.len() {
+                    self.delete_confirm = Some(i);
+                }
+            }
+            Msg::EditProject(i) => {
+                if i < self.projects.len() {
+                    self.open_project_dialog(Some(i));
+                }
+            }
+            Msg::PushProject(i) => {
+                if i < self.projects.len() {
+                    self.start_push(i);
+                }
+            }
+            Msg::OpenRunProject(i) => {
+                if i < self.projects.len() {
+                    self.open_run_dialog(i);
+                }
+            }
+            Msg::OpenWebStorm(i) => {
+                if i < self.projects.len() {
+                    self.open_in_webstorm(i);
+                }
+            }
+            Msg::TogglePin(i) => {
+                if i < self.projects.len() {
+                    self.toggle_pin(i);
+                }
+            }
+
+            // Project dialog
+            Msg::ProjectInputChanged(val) => {
+                if let Some(d) = self.project_dialog.as_mut() {
+                    d.input = val;
+                }
+            }
+            Msg::ProjectFetchInfo => self.fetch_info(),
+            Msg::ProjectTitleChanged(val) => {
+                if let Some(d) = self.project_dialog.as_mut() {
+                    d.title = val;
+                    update_path(d);
+                }
+            }
+            Msg::ProjectVersionSelected(idx) => {
+                if let (Some(d), Some(idx)) = (self.project_dialog.as_mut(), idx) {
+                    if let Some(v) = d.versions.get(idx).cloned() {
+                        d.version = v;
+                        update_path(d);
+                    }
+                }
+            }
+            Msg::ProjectPathChanged(val) => {
+                if let Some(d) = self.project_dialog.as_mut() {
+                    d.path = val;
+                }
+            }
+            Msg::ProjectDialogClosed(result) => match result {
+                ContentDialogResult::Primary => self.save_project(),
+                _ => {
+                    self.project_dialog = None;
+                }
+            },
+
+            // Search match dialog
+            Msg::SearchMatchSelected(idx) => {
+                if let (Some(d), Some(idx)) = (self.project_dialog.as_mut(), idx) {
+                    if idx < d.matches.len() {
+                        d.picked = idx;
+                    }
+                }
+            }
+            Msg::SearchMatchClosed(result) => {
+                let picked_script = if result == ContentDialogResult::Primary {
+                    self.project_dialog.as_ref().and_then(|d| {
+                        if d.matches.len() == 1 {
+                            d.matches.first().cloned()
+                        } else {
+                            d.matches.get(d.picked).cloned()
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(script) = picked_script {
+                    self.use_script(script);
+                } else if let Some(d) = self.project_dialog.as_mut() {
+                    d.matches.clear();
+                }
+            }
+
+            // Settings dialog
+            Msg::SettingsPreservedChanged(val) => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.preserved_text = val;
+                }
+            }
+            Msg::SettingsAutoArchiveToggled(val) => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.auto_archive_enabled = val;
+                }
+            }
+            Msg::SettingsAutoArchiveDaysChanged(val) => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.auto_archive_days = val;
+                }
+            }
+            Msg::SettingsAutoDeleteToggled(val) => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.auto_delete_archived_enabled = val;
+                }
+            }
+            Msg::SettingsAutoDeleteDaysChanged(val) => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.auto_delete_archived_days = val;
+                }
+            }
+            Msg::SettingsResetDefault => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.preserved_text = DEFAULT_PRESERVED.join("\n");
+                    d.auto_archive_enabled = true;
+                    d.auto_archive_days = DEFAULT_AUTO_ARCHIVE_DAYS.to_string();
+                    d.auto_delete_archived_enabled = true;
+                    d.auto_delete_archived_days = DEFAULT_ARCHIVE_DELETE_DAYS.to_string();
+                }
+            }
+            Msg::SettingsDialogClosed(result) => match result {
+                ContentDialogResult::Primary => self.apply_settings_dialog(),
+                _ => {
+                    self.settings_dialog = None;
+                }
+            },
+
+            // Run dialog
+            Msg::RunNameChanged(val) => {
+                if let Some(d) = self.run_dialog.as_mut() {
+                    d.name = val;
+                }
+            }
+            Msg::RunFunctionPicked(idx) => {
+                if let (Some(d), Some(idx)) = (self.run_dialog.as_mut(), idx) {
+                    let filtered = filtered_run_functions(d);
+                    if let Some((name, _)) = filtered.get(idx) {
+                        d.name = name.clone();
+                    }
+                }
+            }
+            Msg::RunReloadToggled(val) => {
+                if let Some(d) = self.run_dialog.as_mut() {
+                    d.reload = val;
+                }
+            }
+            Msg::RunDialogClosed(result) => match result {
+                ContentDialogResult::Primary => self.submit_run_dialog(),
+                _ => {
+                    self.run_dialog = None;
+                }
+            },
+
+            // Small modals
+            Msg::DeleteConfirmClosed(result) => {
+                if let Some(index) = self.delete_confirm.take() {
+                    if result == ContentDialogResult::Primary && index < self.projects.len() {
+                        let name = util::format_name_from_path(&self.projects[index].path);
+                        self.projects.remove(index);
+                        self.save_projects();
+                        self.notifier.log(format!("Deleted project: {name}"));
+                    }
+                }
+            }
+            Msg::PushPromptClosed(result) => {
+                self.resolve_push_prompt(result == ContentDialogResult::Primary);
+            }
+            Msg::PushPromptOpenUrl => {
+                open_url(clasp::APPS_SCRIPT_SETTINGS_URL);
+            }
+            Msg::MessageClosed => {
+                self.messages.pop_front();
+            }
+        }
+    }
+
+    fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
+        context.window_title(single_instance::WINDOW_TITLE);
+        context.window_visuals(
+            WindowVisuals::new()
+                .backdrop(WindowBackdrop::Mica)
+                .theme(WindowTheme::System)
+                .client_size(980.0, 680.0)
+                .constraints(WindowConstraints {
+                    min_width: Some(800.0),
+                    min_height: Some(500.0),
+                    max_width: None,
+                    max_height: None,
+                }),
+        );
+        context.on_color_scheme(context.callback(Msg::ColorSchemeChanged));
+
+        let active_modal = self.active_modal();
+
+        Grid::new()
+            .rows([
+                GridLength::Auto,         // Header
+                GridLength::STAR,         // Project list
+                GridLength::Auto,         // Controls bar
+                GridLength::Pixel(200.0), // Log output
+            ])
+            .row_spacing(8.0)
+            .margin(Thickness::uniform(12.0))
+            .children((
+                self.header_view(),
+                self.project_list_view(context),
+                self.controls_view(context),
+                self.log_view(context),
+                // Native WinUI 3 ContentDialogs (controlled via priority-based single `is_open`)
+                self.message_dialog_view(context, active_modal == ActiveModal::Message),
+                self.push_prompt_dialog_view(context, active_modal == ActiveModal::PushPrompt),
+                self.delete_confirm_dialog_view(context, active_modal == ActiveModal::DeleteConfirm),
+                self.search_match_dialog_view(context, active_modal == ActiveModal::SearchMatch),
+                self.project_dialog_view(context, active_modal == ActiveModal::Project),
+                self.settings_dialog_view(context, active_modal == ActiveModal::Settings),
+                self.run_dialog_view(context, active_modal == ActiveModal::Run),
+            ))
+    }
+}
+
+impl AspmApp {
+    fn spawn_bg_pump(&self, context: &ComponentContext<Self>) {
+        let rx = Arc::clone(&self.bg_rx);
+        let next_archive = self.last_archive_check + ARCHIVE_CHECK_INTERVAL;
+        let archive_enabled =
+            self.settings.auto_archive_enabled || self.settings.auto_delete_archived_enabled;
+        context.spawn_background(move |cancel| {
+            let guard = rx.lock().unwrap();
+            loop {
+                if cancel.is_cancelled() {
+                    return Msg::PumpStopped;
+                }
+                match guard.recv_timeout(BG_POLL_TIMEOUT) {
+                    Ok(first) => {
+                        let mut batch = vec![first];
+                        while let Ok(more) = guard.try_recv() {
+                            batch.push(more);
+                            if batch.len() >= 128 {
+                                break;
+                            }
+                        }
+                        return Msg::BgBatch(batch);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if archive_enabled && Instant::now() >= next_archive {
+                            return Msg::ArchiveCheckTick;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return Msg::PumpStopped,
+                }
+            }
+        });
+    }
+
+    fn active_modal(&self) -> ActiveModal {
+        if !self.messages.is_empty() {
+            ActiveModal::Message
+        } else if self.push_prompt.is_some() {
+            ActiveModal::PushPrompt
+        } else if self.delete_confirm.is_some() {
+            ActiveModal::DeleteConfirm
+        } else if self.project_dialog.as_ref().is_some_and(|d| !d.matches.is_empty()) {
+            ActiveModal::SearchMatch
+        } else if self.project_dialog.is_some() {
+            ActiveModal::Project
+        } else if self.settings_dialog.is_some() {
+            ActiveModal::Settings
+        } else if self.run_dialog.is_some() {
+            ActiveModal::Run
+        } else {
+            ActiveModal::None
+        }
     }
 
     // ---- events -------------------------------------------------------------------------------
 
-    fn drain_events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.events.try_recv() {
-            match event {
-                AppEvent::Log(line) => {
-                    self.log.push_str(&line);
-                    if let Some(bridge) = &self.bridge {
-                        bridge.broadcast_to_peers(&json!({"type": "log", "line": line}));
-                    }
+    fn handle_app_event(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::Log(line) => {
+                self.log.push_str(&line);
+                if let Some(bridge) = &self.bridge {
+                    bridge.broadcast_to_peers(&json!({"type": "log", "line": line}));
                 }
-                AppEvent::Message(title, body) => self.messages.push_back((title, body)),
-                AppEvent::CloneFinished(path) => {
-                    self.cloning.remove(&path);
-                    if let Some(bridge) = &self.bridge {
-                        bridge.broadcast_to_peers(&json!({"type": "clone_finished", "path": path}));
-                    }
-                    self.broadcast_state();
+            }
+            AppEvent::Message(title, body) => self.messages.push_back((title, body)),
+            AppEvent::CloneFinished(path) => {
+                self.cloning.remove(&path);
+                if let Some(bridge) = &self.bridge {
+                    bridge.broadcast_to_peers(&json!({"type": "clone_finished", "path": path}));
                 }
-                AppEvent::Pushed { script_id } => self.refresh_editor_tabs(&script_id),
-                AppEvent::PushPrompt(job, prompt) => {
-                    self.push_prompt = Some((job, prompt));
-                    if let (Some(bridge), Some(payload)) = (&self.bridge, self.push_prompt_payload()) {
-                        bridge.broadcast_to_peers(&payload);
-                    }
+                self.broadcast_state();
+            }
+            AppEvent::Pushed { script_id } => self.refresh_editor_tabs(&script_id),
+            AppEvent::PushPrompt(job, prompt) => {
+                self.push_prompt = Some((job, prompt));
+                if let (Some(bridge), Some(payload)) = (&self.bridge, self.push_prompt_payload()) {
+                    bridge.broadcast_to_peers(&payload);
                 }
-                AppEvent::Fetched { generation, title, versions } => self.on_fetched(generation, title, versions),
-                AppEvent::Searched { generation, result } => self.on_searched(generation, result),
-                AppEvent::PeerFetched { peer_id, req_id, script_id, title, versions } => {
-                    let suggested_path = suggested_project_path(&title, "latest");
-                    self.send_peer(
-                        peer_id,
-                        &json!({
-                            "type": "fetched",
-                            "reqId": req_id,
-                            "scriptId": script_id,
-                            "title": title,
-                            "versions": versions.list,
-                            "descriptions": versions.descriptions,
-                            "suggestedPath": suggested_path,
-                        }),
-                    );
+            }
+            AppEvent::Fetched { generation, title, versions } => {
+                self.on_fetched(generation, title, versions)
+            }
+            AppEvent::Searched { generation, result } => self.on_searched(generation, result),
+            AppEvent::PeerFetched { peer_id, req_id, script_id, title, versions } => {
+                let suggested_path = suggested_project_path(&title, "latest");
+                self.send_peer(
+                    peer_id,
+                    &json!({
+                        "type": "fetched",
+                        "reqId": req_id,
+                        "scriptId": script_id,
+                        "title": title,
+                        "versions": versions.list,
+                        "descriptions": versions.descriptions,
+                        "suggestedPath": suggested_path,
+                    }),
+                );
+            }
+            AppEvent::PeerSearched { peer_id, req_id, result } => match result {
+                Ok(matches) => self.send_peer(
+                    peer_id,
+                    &json!({"type": "searched", "reqId": req_id, "matches": matches}),
+                ),
+                Err(e) => {
+                    self.send_peer(peer_id, &json!({"type": "searched", "reqId": req_id, "error": e}))
                 }
-                AppEvent::PeerSearched { peer_id, req_id, result } => match result {
-                    Ok(matches) => self.send_peer(peer_id, &json!({"type": "searched", "reqId": req_id, "matches": matches})),
-                    Err(e) => self.send_peer(peer_id, &json!({"type": "searched", "reqId": req_id, "error": e})),
-                },
-                AppEvent::AutoArchiveChecked { generation, now, updates } => {
-                    self.on_auto_archive_checked(generation, now, updates);
-                }
+            },
+            AppEvent::AutoArchiveChecked { generation, now, updates } => {
+                self.on_auto_archive_checked(generation, now, updates);
             }
         }
-        while let Ok(event) = self.bridge_events.try_recv() {
-            match event {
-                BridgeEvent::Clients(ids) => self.on_bridge_clients(&ids),
-                BridgeEvent::Message(msg) => self.on_bridge_message(ctx, &msg),
-                BridgeEvent::PeerConnected(peer_id) => self.on_peer_connected(peer_id),
-                BridgeEvent::PeerCommand { peer_id, msg } => self.on_peer_command(peer_id, &msg),
-            }
+    }
+
+    fn handle_bridge_event(&mut self, event: BridgeEvent) {
+        match event {
+            BridgeEvent::Clients(ids) => self.on_bridge_clients(&ids),
+            BridgeEvent::Message(msg) => self.on_bridge_message(&msg),
+            BridgeEvent::PeerConnected(peer_id) => self.on_peer_connected(peer_id),
+            BridgeEvent::PeerCommand { peer_id, msg } => self.on_peer_command(peer_id, &msg),
         }
     }
 
     fn save_projects(&mut self) {
         if let Err(e) = config::save_projects(&self.projects) {
-            self.messages.push_back(("Error".into(), format!("Could not save the project list:\n{e}")));
+            self.messages
+                .push_back(("Error".into(), format!("Could not save the project list:\n{e}")));
         }
         self.broadcast_state();
-        // self.checked.resize(self.projects.len(), false);
     }
 
     // ---- IDE plugin RPC (WebStorm thin client) --------------------------------------------------
@@ -311,7 +754,11 @@ impl AspmApp {
             "kind": kind,
             "title": prompt.title(),
             "question": prompt.question(),
-            "url": if *prompt == clasp::PushPrompt::EnableApi { Some(clasp::APPS_SCRIPT_SETTINGS_URL) } else { None },
+            "url": if *prompt == clasp::PushPrompt::EnableApi {
+                Some(clasp::APPS_SCRIPT_SETTINGS_URL)
+            } else {
+                None
+            },
         }))
     }
 
@@ -328,7 +775,11 @@ impl AspmApp {
         let norm = |p: &str| p.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
         let target_path = norm(path);
         if !id.is_empty() && !target_path.is_empty() {
-            if let Some(i) = self.projects.iter().position(|p| p.id == id && norm(&p.path) == target_path) {
+            if let Some(i) = self
+                .projects
+                .iter()
+                .position(|p| p.id == id && norm(&p.path) == target_path)
+            {
                 return Some(i);
             }
         }
@@ -348,7 +799,10 @@ impl AspmApp {
         let req_id = msg["reqId"].as_str().unwrap_or("").to_string();
         let reply = |this: &Self, ok: bool, err: Option<&str>| {
             if !req_id.is_empty() {
-                this.send_peer(peer_id, &json!({"type": "cmd_result", "reqId": req_id, "ok": ok, "error": err}));
+                this.send_peer(
+                    peer_id,
+                    &json!({"type": "cmd_result", "reqId": req_id, "ok": ok, "error": err}),
+                );
             }
         };
 
@@ -361,7 +815,10 @@ impl AspmApp {
                 reply(self, true, None);
             }
             "clone" => {
-                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
                     reply(self, false, Some("Project not found in ASPM."));
                     return;
                 };
@@ -369,7 +826,10 @@ impl AspmApp {
                 reply(self, true, None);
             }
             "push" => {
-                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
                     reply(self, false, Some("Project not found in ASPM."));
                     return;
                 };
@@ -393,16 +853,25 @@ impl AspmApp {
                 let path = msg["path"].as_str().unwrap_or("");
                 let resolved = if !path.is_empty() {
                     PathBuf::from(path)
-                } else if let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), "") {
+                } else if let Some(i) =
+                    self.find_project_index(msg["id"].as_str().unwrap_or(""), "")
+                {
                     PathBuf::from(&self.projects[i].path)
                 } else {
                     PathBuf::new()
                 };
-                let functions = if resolved.is_dir() { util::list_local_functions(&resolved) } else { Vec::new() };
-                self.send_peer(peer_id, &json!({"type": "functions", "reqId": req_id, "functions": functions}));
+                let functions =
+                    if resolved.is_dir() { util::list_local_functions(&resolved) } else { Vec::new() };
+                self.send_peer(
+                    peer_id,
+                    &json!({"type": "functions", "reqId": req_id, "functions": functions}),
+                );
             }
             "run" => {
-                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
                     reply(self, false, Some("Project not found in ASPM."));
                     return;
                 };
@@ -423,7 +892,10 @@ impl AspmApp {
                 }
             }
             "toggle_pin" => {
-                if let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) {
+                if let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) {
                     self.toggle_pin(i);
                     reply(self, true, None);
                 } else {
@@ -431,7 +903,10 @@ impl AspmApp {
                 }
             }
             "archive" => {
-                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
                     reply(self, false, Some("Project not found in ASPM."));
                     return;
                 };
@@ -447,7 +922,10 @@ impl AspmApp {
                 reply(self, true, None);
             }
             "restore" => {
-                if let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) {
+                if let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) {
                     self.restore_project(i);
                     reply(self, true, None);
                 } else {
@@ -455,11 +933,17 @@ impl AspmApp {
                 }
             }
             "delete" => {
-                let Some(i) = self.find_project_index(msg["id"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or("")) else {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
                     reply(self, false, Some("Project not found in ASPM."));
                     return;
                 };
-                if self.delete_confirm.is_some() || self.run_dialog.is_some() || self.project_dialog.is_some() {
+                if self.delete_confirm.is_some()
+                    || self.run_dialog.is_some()
+                    || self.project_dialog.is_some()
+                {
                     reply(self, false, Some("Close active dialog in ASPM before deleting."));
                     return;
                 }
@@ -481,17 +965,26 @@ impl AspmApp {
                 let n = self.notifier.clone();
                 if !util::looks_like_script_id(&text) {
                     thread::spawn(move || {
-                        let result = clasp::list_scripts().map(|scripts| util::find_scripts_by_title(&text, &scripts));
+                        let result = clasp::list_scripts()
+                            .map(|scripts| util::find_scripts_by_title(&text, &scripts));
                         n.send(AppEvent::PeerSearched { peer_id, req_id, result });
                     });
                 } else {
                     thread::spawn(move || {
                         let title = clasp::list_scripts()
                             .ok()
-                            .and_then(|scripts| scripts.into_iter().find(|s| s.id == text).map(|s| s.name))
+                            .and_then(|scripts| {
+                                scripts.into_iter().find(|s| s.id == text).map(|s| s.name)
+                            })
                             .unwrap_or_else(|| "New Script".into());
                         let versions = clasp::versions(&text);
-                        n.send(AppEvent::PeerFetched { peer_id, req_id, script_id: text, title, versions });
+                        n.send(AppEvent::PeerFetched {
+                            peer_id,
+                            req_id,
+                            script_id: text,
+                            title,
+                            versions,
+                        });
                     });
                 }
             }
@@ -499,7 +992,10 @@ impl AspmApp {
                 let title = msg["title"].as_str().unwrap_or("");
                 let version = msg["version"].as_str().unwrap_or("latest");
                 let path = suggested_project_path(title, version);
-                self.send_peer(peer_id, &json!({"type": "suggested_path", "reqId": req_id, "path": path}));
+                self.send_peer(
+                    peer_id,
+                    &json!({"type": "suggested_path", "reqId": req_id, "path": path}),
+                );
             }
             "add_project" => {
                 let id = msg["id"].as_str().unwrap_or("").trim().to_string();
@@ -581,21 +1077,37 @@ impl AspmApp {
                     }
                 }
                 if seen.contains(&clean::normalize_entry(".clasp.json")) {
-                    reply(self, false, Some(".clasp.json can't be kept: clasp clone fails if it already exists."));
+                    reply(
+                        self,
+                        false,
+                        Some(".clasp.json can't be kept: clasp clone fails if it already exists."),
+                    );
                     return;
                 }
-                let auto_archive_enabled = s["auto_archive_enabled"].as_bool().unwrap_or(self.settings.auto_archive_enabled);
-                let auto_archive_days = s["auto_archive_days"].as_u64().unwrap_or(self.settings.auto_archive_days as u64) as u32;
+                let auto_archive_enabled = s["auto_archive_enabled"]
+                    .as_bool()
+                    .unwrap_or(self.settings.auto_archive_enabled);
+                let auto_archive_days = s["auto_archive_days"]
+                    .as_u64()
+                    .unwrap_or(self.settings.auto_archive_days as u64)
+                    as u32;
                 if auto_archive_enabled && auto_archive_days < 1 {
                     reply(self, false, Some("Auto-archive duration must be at least 1 day."));
                     return;
                 }
-                let auto_delete_archived_enabled =
-                    s["auto_delete_archived_enabled"].as_bool().unwrap_or(self.settings.auto_delete_archived_enabled);
-                let auto_delete_archived_days =
-                    s["auto_delete_archived_days"].as_u64().unwrap_or(self.settings.auto_delete_archived_days as u64) as u32;
+                let auto_delete_archived_enabled = s["auto_delete_archived_enabled"]
+                    .as_bool()
+                    .unwrap_or(self.settings.auto_delete_archived_enabled);
+                let auto_delete_archived_days = s["auto_delete_archived_days"]
+                    .as_u64()
+                    .unwrap_or(self.settings.auto_delete_archived_days as u64)
+                    as u32;
                 if auto_delete_archived_enabled && auto_delete_archived_days < 1 {
-                    reply(self, false, Some("Auto-delete archive duration must be at least 1 day."));
+                    reply(
+                        self,
+                        false,
+                        Some("Auto-delete archive duration must be at least 1 day."),
+                    );
                     return;
                 }
                 let new_settings = Settings {
@@ -628,7 +1140,7 @@ impl AspmApp {
     }
 
     fn archive_project(&mut self, index: usize) {
-        if self.projects[index].pinned {
+        if self.projects[index].pinned || self.cloning.contains(&self.projects[index].path) {
             return;
         }
         let name = util::format_name_from_path(&self.projects[index].path);
@@ -662,16 +1174,22 @@ impl AspmApp {
     }
 
     fn purge_expired_archived(&mut self) {
-        if !self.settings.auto_delete_archived_enabled || self.settings.auto_delete_archived_days == 0 {
+        if !self.settings.auto_delete_archived_enabled
+            || self.settings.auto_delete_archived_days == 0
+        {
             return;
         }
         // Avoid shifting indices while a modal holds an index into `self.projects`.
-        if self.delete_confirm.is_some() || self.run_dialog.is_some() || self.project_dialog.is_some() {
+        if self.delete_confirm.is_some()
+            || self.run_dialog.is_some()
+            || self.project_dialog.is_some()
+        {
             return;
         }
         let now = util::now_unix();
         let max_days = self.settings.auto_delete_archived_days;
-        let (removed_names, changed) = purge_expired_archived_projects(&mut self.projects, now, max_days);
+        let (removed_names, changed) =
+            purge_expired_archived_projects(&mut self.projects, now, max_days);
         if changed {
             self.save_projects();
         }
@@ -729,10 +1247,16 @@ impl AspmApp {
         let mut changed = false;
         let mut archived_names = Vec::new();
         for (id, path, status) in updates {
-            let Some(project) = self.projects.iter_mut().find(|p| p.id == id && p.path == path && !p.archived && !p.pinned) else {
+            let Some(project) = self
+                .projects
+                .iter_mut()
+                .find(|p| p.id == id && p.path == path && !p.archived && !p.pinned)
+            else {
                 continue;
             };
-            if project.last_touched.is_some_and(|t| t >= now) || self.cloning.contains(&project.path) {
+            if project.last_touched.is_some_and(|t| t >= now)
+                || self.cloning.contains(&project.path)
+            {
                 continue;
             }
             match status {
@@ -771,232 +1295,899 @@ impl AspmApp {
         }
     }
 
-    // ---- main window --------------------------------------------------------------------------
+    // ---- main window views --------------------------------------------------------------------
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if colored_button(ui, "Add Project", BLUE, 0.0).clicked() {
-                self.open_project_dialog(None);
-            }
-            if ui.button("Settings").clicked() {
-                self.settings_dialog = Some(SettingsDialog {
-                    preserved_text: self.settings.preserved.join("\n"),
-                    auto_archive_enabled: self.settings.auto_archive_enabled,
-                    auto_archive_days: self.settings.auto_archive_days.max(1).to_string(),
-                    auto_delete_archived_enabled: self.settings.auto_delete_archived_enabled,
-                    auto_delete_archived_days: self.settings.auto_delete_archived_days.max(1).to_string(),
-                });
-            }
-            ui.label(RichText::new(&self.bridge_status.0).color(self.bridge_status.1).size(12.5));
-            // Multi-select clone, disabled for now (Clone Ulang is on each project row):
-            // ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            //     let label = if self.cloning { "Cloning..." } else { "Clone Ulang" };
-            //     let button = egui::Button::new(RichText::new(label).color(Color32::WHITE).size(16.0))
-            //         .fill(GREEN)
-            //         .min_size(Vec2::new(120.0, 32.0));
-            //     if ui.add_enabled(!self.cloning, button).clicked() {
-            //         self.start_clone();
-            //     }
-            // });
-        });
-        ui.add_space(6.0);
-    }
-
-    fn project_list(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| ui.heading(RichText::new("Apps Script Project Manager").strong().size(20.0)));
-        ui.add_space(4.0);
-
-        // let mut all = !self.checked.is_empty() && self.checked.iter().all(|c| *c);
-        // if ui.checkbox(&mut all, RichText::new("Select All").strong()).changed() {
-        //     self.checked.iter_mut().for_each(|c| *c = all);
-        // }
-
-        let mut action = None;
-        let pinned_indices: Vec<usize> =
-            self.projects.iter().enumerate().filter(|(_, p)| !p.archived && p.pinned).map(|(i, _)| i).collect();
-        let other_indices: Vec<usize> =
-            self.projects.iter().enumerate().filter(|(_, p)| !p.archived && !p.pinned).map(|(i, _)| i).collect();
-        let archived_indices: Vec<usize> =
-            self.projects.iter().enumerate().filter(|(_, p)| p.archived).map(|(i, _)| i).collect();
-        let has_active = !pinned_indices.is_empty() || !other_indices.is_empty();
-
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            // ui.label(RichText::new("Select Projects to Clone").weak());
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0; // rows sit tight against the borders
-                if !has_active && !archived_indices.is_empty() {
-                    ui.label(RichText::new("No active projects.").weak());
-                }
-
-                if !pinned_indices.is_empty() {
-                    egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(0xf2, 0xfa, 0xf8))
-                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xb8, 0xe2, 0xd8)))
-                        .show(ui, |ui| {
-                            let header = RichText::new(format!("Pinned ({})", pinned_indices.len())).strong().color(TEAL);
-                            egui::CollapsingHeader::new(header).id_salt("pinned_projects").default_open(true).show(ui, |ui| {
-                                for (row_idx, &i) in pinned_indices.iter().enumerate() {
-                                    if row_idx > 0 {
-                                        ui.add(egui::Separator::default().spacing(2.0));
-                                    }
-                                    self.active_project_row(ui, i, &mut action);
-                                }
-                            });
-                        });
-                    if !other_indices.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(format!("Projects ({})", other_indices.len())).strong().weak().small());
-                        ui.add_space(2.0);
-                    }
-                }
-
-                for (row_idx, &i) in other_indices.iter().enumerate() {
-                    if row_idx > 0 {
-                        ui.add(egui::Separator::default().spacing(2.0)); // horizontal border between scripts
-                    }
-                    self.active_project_row(ui, i, &mut action);
-                }
-
-                if !archived_indices.is_empty() {
-                    ui.add_space(8.0);
-                    if has_active {
-                        ui.add(egui::Separator::default().spacing(6.0));
-                    }
-                    let header = RichText::new(format!("Archived ({})", archived_indices.len())).strong().weak();
-                    egui::CollapsingHeader::new(header).id_salt("archived_projects").default_open(false).show(ui, |ui| {
-                        let now = util::now_unix();
-                        for (row_idx, &i) in archived_indices.iter().enumerate() {
-                            let project = &self.projects[i];
-                            if row_idx > 0 {
-                                ui.add(egui::Separator::default().spacing(2.0));
-                            }
-                            let mut name = util::format_name_from_path(&project.path);
-                            if project.version != "latest" {
-                                name.push_str(&format!(" (v{})", project.version));
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).weak());
-                                if let Some(age) = util::format_inactive_age(project.archived_at, now) {
-                                    ui.label(RichText::new(format!("[archived {age}]")).small().weak());
-                                } else if let Some(age) = util::format_inactive_age(project.last_touched, now) {
-                                    ui.label(RichText::new(format!("[{age}]")).small().weak());
-                                }
-                                let path_width = (ui.available_width() - 160.0).max(40.0);
-                                ui.allocate_ui(Vec2::new(path_width, 20.0), |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(format!("({})", project.path)).small().weak())
-                                            .truncate(),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if colored_button(ui, "Del", RED, 50.0).clicked() {
-                                        action = Some(RowAction::Delete(i));
-                                    }
-                                    if colored_button(ui, "Restore", GREEN, 64.0).clicked() {
-                                        action = Some(RowAction::Restore(i));
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-            });
-        });
-
-        match action {
-            Some(RowAction::Clone(i)) => self.start_clone(i),
-            Some(RowAction::Delete(i)) => self.delete_confirm = Some(i),
-            Some(RowAction::Edit(i)) => self.open_project_dialog(Some(i)),
-            Some(RowAction::Push(i)) => self.start_push(i),
-            Some(RowAction::Run(i)) => self.open_run_dialog(i),
-            Some(RowAction::WebStorm(i)) => self.open_in_webstorm(i),
-            Some(RowAction::Archive(i)) => self.archive_project(i),
-            Some(RowAction::Restore(i)) => self.restore_project(i),
-            Some(RowAction::TogglePin(i)) => self.toggle_pin(i),
-            None => {}
+    fn muted_color(&self) -> Color {
+        match self.color_scheme {
+            ColorScheme::Light => Color::rgb(0x66, 0x66, 0x66),
+            ColorScheme::Dark => Color::rgb(0xaa, 0xaa, 0xaa),
         }
     }
 
-    fn active_project_row(&self, ui: &mut egui::Ui, i: usize, action: &mut Option<RowAction>) {
+    fn divider_color(&self) -> Color {
+        match self.color_scheme {
+            ColorScheme::Light => Color::argb(0x22, 0x00, 0x00, 0x00),
+            ColorScheme::Dark => Color::argb(0x28, 0xff, 0xff, 0xff),
+        }
+    }
+
+    fn pinned_surface(&self) -> (Color, Color) {
+        match self.color_scheme {
+            ColorScheme::Light => (Color::rgb(0xf2, 0xfa, 0xf8), Color::rgb(0xb8, 0xe2, 0xd8)),
+            ColorScheme::Dark => (Color::rgb(0x16, 0x2a, 0x26), Color::rgb(0x23, 0x5c, 0x50)),
+        }
+    }
+
+    fn header_view(&self) -> View {
+        TextBlock::new()
+            .text("Apps Script Project Manager")
+            .font_size(20.0)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .grid_row(0)
+            .into()
+    }
+
+    fn controls_view(&self, context: &ViewContext<Self>) -> View {
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.0)
+            .grid_row(2)
+            .children((
+                colored_btn(
+                    BLUE,
+                    BLUE_HOVER,
+                    BLUE_PRESS,
+                    None,
+                    true,
+                    on_click(context, || Msg::OpenAddProject),
+                )
+                .grid_column(0)
+                .content("Add Project"),
+                compact_btn(None, true, on_click(context, || Msg::OpenSettings))
+                    .grid_column(1)
+                    .content("Settings"),
+                TextBlock::new()
+                    .text(&self.bridge_status.0)
+                    .font_size(12.5)
+                    .foreground(self.bridge_status.1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
+                    .grid_column(2),
+                Button::new()
+                    .style(ButtonStyle::Subtle)
+                    .is_enabled(!self.log.is_empty())
+                    .on_click(on_click(context, || Msg::ClearLog))
+                    .grid_column(3)
+                    .content("Clear Log"),
+            ))
+    }
+
+    fn project_list_view(&self, context: &ViewContext<Self>) -> View {
+        let pinned_indices: Vec<usize> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.archived && p.pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let other_indices: Vec<usize> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.archived && !p.pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let archived_indices: Vec<usize> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.archived)
+            .map(|(i, _)| i)
+            .collect();
+        let has_active = !pinned_indices.is_empty() || !other_indices.is_empty();
+
+        let mut sections: Vec<KeyedView> = Vec::new();
+
+        if !has_active && archived_indices.is_empty() {
+            sections.push(KeyedView::new(
+                "empty_all",
+                TextBlock::new()
+                    .text("No projects yet. Click \"Add Project\" to get started.")
+                    .foreground(self.muted_color())
+                    .margin(Thickness::uniform(8.0)),
+            ));
+        } else if !has_active {
+            sections.push(KeyedView::new(
+                "empty_active",
+                TextBlock::new()
+                    .text("No active projects.")
+                    .foreground(self.muted_color())
+                    .margin(Thickness::uniform(4.0)),
+            ));
+        }
+
+        if !pinned_indices.is_empty() {
+            let (bg, border) = self.pinned_surface();
+            let mut pinned_rows = Vec::with_capacity(pinned_indices.len() * 2);
+            for (row_idx, &i) in pinned_indices.iter().enumerate() {
+                if row_idx > 0 {
+                    pinned_rows.push(KeyedView::new(
+                        format!("pin_sep:{i}"),
+                        self.row_separator(),
+                    ));
+                }
+                pinned_rows.push(KeyedView::new(
+                    format!("pin_row:{}:{}", self.projects[i].id, self.projects[i].path),
+                    self.active_project_row(context, i),
+                ));
+            }
+            let expander = Expander::new()
+                .is_expanded(self.pinned_expanded)
+                .on_is_expanded_changed(context.callback(Msg::SetPinnedExpanded))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .slots([
+                    SlotView::new(
+                        ExpanderSlot::Header,
+                        TextBlock::new()
+                            .text(format!("Pinned ({})", pinned_indices.len()))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .foreground(TEAL),
+                    ),
+                    SlotView::new(
+                        ExpanderSlot::Content,
+                        StackPanel::new()
+                            .spacing(4.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .keyed_children(pinned_rows),
+                    ),
+                ]);
+            sections.push(KeyedView::new(
+                "pinned_card",
+                Border::new()
+                    .background(bg)
+                    .border_brush(border)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(6.0))
+                    .padding(Thickness::uniform(4.0))
+                    .content(expander),
+            ));
+
+            if !other_indices.is_empty() {
+                sections.push(KeyedView::new(
+                    "other_header",
+                    TextBlock::new()
+                        .text(format!("Projects ({})", other_indices.len()))
+                        .font_size(12.0)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .foreground(self.muted_color())
+                        .margin(Thickness::new(2.0, 6.0, 0.0, 2.0)),
+                ));
+            }
+        }
+
+        for (row_idx, &i) in other_indices.iter().enumerate() {
+            if row_idx > 0 {
+                sections.push(KeyedView::new(format!("act_sep:{i}"), self.row_separator()));
+            }
+            sections.push(KeyedView::new(
+                format!("act_row:{}:{}", self.projects[i].id, self.projects[i].path),
+                self.active_project_row(context, i),
+            ));
+        }
+
+        if !archived_indices.is_empty() {
+            if has_active {
+                sections.push(KeyedView::new(
+                    "arch_divider",
+                    Rectangle::new()
+                        .height(1.0)
+                        .fill(self.divider_color())
+                        .margin(Thickness::xy(0.0, 6.0)),
+                ));
+            }
+            let now = util::now_unix();
+            let mut archived_rows = Vec::with_capacity(archived_indices.len() * 2);
+            for (row_idx, &i) in archived_indices.iter().enumerate() {
+                if row_idx > 0 {
+                    archived_rows.push(KeyedView::new(
+                        format!("arch_sep:{i}"),
+                        self.row_separator(),
+                    ));
+                }
+                archived_rows.push(KeyedView::new(
+                    format!("arch_row:{}:{}", self.projects[i].id, self.projects[i].path),
+                    self.archived_project_row(context, i, now),
+                ));
+            }
+            let expander = Expander::new()
+                .is_expanded(self.archived_expanded)
+                .on_is_expanded_changed(context.callback(Msg::SetArchivedExpanded))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .slots([
+                    SlotView::new(
+                        ExpanderSlot::Header,
+                        TextBlock::new()
+                            .text(format!("Archived ({})", archived_indices.len()))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .foreground(self.muted_color()),
+                    ),
+                    SlotView::new(
+                        ExpanderSlot::Content,
+                        StackPanel::new()
+                            .spacing(4.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .keyed_children(archived_rows),
+                    ),
+                ]);
+            sections.push(KeyedView::new("archived_section", expander));
+        }
+
+        Border::new()
+            .background(ThemeBrush::CardBackground)
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(CornerRadius::uniform(8.0))
+            .padding(Thickness::uniform(8.0))
+            .grid_row(1)
+            .content(
+                ScrollViewer::new()
+                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                    .content(StackPanel::new().spacing(4.0).keyed_children(sections)),
+            )
+    }
+
+    fn row_separator(&self) -> View {
+        Rectangle::new()
+            .height(1.0)
+            .fill(self.divider_color())
+            .margin(Thickness::xy(0.0, 2.0))
+            .into()
+    }
+
+    fn active_project_row(&self, context: &ViewContext<Self>, i: usize) -> View {
         let project = &self.projects[i];
         let mut name = util::format_name_from_path(&project.path);
         if project.version != "latest" {
             name.push_str(&format!(" (v{})", project.version));
         }
-        ui.horizontal(|ui| {
-            let pin_resp = if project.pinned {
-                colored_button(ui, "Pinned", TEAL, 56.0)
-                    .on_hover_text("Pinned to top & excluded from archive. Click to unpin.")
-            } else {
-                ui.add(egui::Button::new("Pin").min_size(Vec2::new(56.0, 24.0)))
-                    .on_hover_text("Pin script to top & exclude from archive")
-            };
-            if pin_resp.clicked() {
-                *action = Some(RowAction::TogglePin(i));
-            }
-            if project.pinned {
-                ui.label(RichText::new(name).strong());
-            } else {
-                ui.label(name);
-            }
-            let path_width = (ui.available_width() - 510.0).max(40.0);
-            ui.allocate_ui(Vec2::new(path_width, 20.0), |ui| {
-                ui.add(egui::Label::new(RichText::new(format!("({})", project.path)).small().weak()).truncate());
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // right-to-left: the last button added sits furthest left
-                if colored_button(ui, "WebStorm", WEBSTORM, 82.0).clicked() {
-                    *action = Some(RowAction::WebStorm(i));
-                }
-                if colored_button(ui, "Run", PURPLE, 50.0).clicked() {
-                    *action = Some(RowAction::Run(i));
-                }
-                if colored_button(ui, "Push", ORANGE, 50.0).clicked() {
-                    *action = Some(RowAction::Push(i));
-                }
-                if ui.add(egui::Button::new("Edit").min_size(Vec2::new(50.0, 24.0))).clicked() {
-                    *action = Some(RowAction::Edit(i));
-                }
-                if colored_button(ui, "Del", RED, 50.0).clicked() {
-                    *action = Some(RowAction::Delete(i));
-                }
-                let cloning = self.cloning.contains(&project.path);
-                let archive_resp = ui
-                    .add_enabled(
-                        !cloning && !project.pinned,
-                        egui::Button::new("Archive").min_size(Vec2::new(58.0, 24.0)),
-                    )
-                    .on_disabled_hover_text(if project.pinned {
-                        "Pinned scripts cannot be archived"
-                    } else {
-                        "Cannot archive while cloning"
-                    });
-                if archive_resp.clicked() {
-                    *action = Some(RowAction::Archive(i));
-                }
-                let label = if cloning { "Cloning..." } else { "Clone Ulang" };
-                let button = colored(label, GREEN).min_size(Vec2::new(100.0, 24.0));
-                if ui.add_enabled(!cloning, button).clicked() {
-                    *action = Some(RowAction::Clone(i));
-                }
-            });
-        });
+        let cloning = self.cloning.contains(&project.path);
+
+        let pin_btn: View = if project.pinned {
+            colored_btn(
+                TEAL,
+                TEAL_HOVER,
+                TEAL_PRESS,
+                Some(64.0),
+                true,
+                on_click(context, move || Msg::TogglePin(i)),
+            )
+            .grid_column(0)
+            .content("Pinned")
+            .tooltip("Pinned to top & excluded from archive. Click to unpin.")
+        } else {
+            compact_btn(Some(64.0), true, on_click(context, move || Msg::TogglePin(i)))
+                .grid_column(0)
+                .content("Pin")
+                .tooltip("Pin script to top & exclude from archive")
+        };
+
+        let name_block = TextBlock::new()
+            .text(name)
+            .font_size(13.5)
+            .font_weight(if project.pinned { FontWeight::SEMI_BOLD } else { FontWeight::NORMAL })
+            .vertical_alignment(VerticalAlignment::Center);
+
+        let path_block = TextBlock::new()
+            .text(format!("({})", project.path))
+            .font_size(11.5)
+            .foreground(self.muted_color())
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .max_lines(1)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(1)
+            .tooltip(project.path.clone());
+
+        let info_grid = Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .column_spacing(6.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(1)
+            .children((name_block.grid_column(0), path_block));
+
+        let clone_label = if cloning { "Cloning..." } else { "Clone Ulang" };
+        let archive_tip = if project.pinned {
+            "Pinned scripts cannot be archived"
+        } else if cloning {
+            "Cannot archive while cloning"
+        } else {
+            "Move project to Archived list"
+        };
+
+        let actions = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(4.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(2)
+            .children((
+                colored_btn(
+                    GREEN,
+                    GREEN_HOVER,
+                    GREEN_PRESS,
+                    Some(96.0),
+                    !cloning,
+                    on_click(context, move || Msg::CloneProject(i)),
+                )
+                .content(clone_label),
+                compact_btn(
+                    Some(64.0),
+                    !cloning && !project.pinned,
+                    on_click(context, move || Msg::ArchiveProject(i)),
+                )
+                .content("Archive")
+                .tooltip(archive_tip),
+                colored_btn(
+                    RED,
+                    RED_HOVER,
+                    RED_PRESS,
+                    Some(46.0),
+                    true,
+                    on_click(context, move || Msg::RequestDeleteProject(i)),
+                )
+                .content("Del"),
+                compact_btn(Some(48.0), true, on_click(context, move || Msg::EditProject(i)))
+                    .content("Edit"),
+                colored_btn(
+                    ORANGE,
+                    ORANGE_HOVER,
+                    ORANGE_PRESS,
+                    Some(52.0),
+                    true,
+                    on_click(context, move || Msg::PushProject(i)),
+                )
+                .content("Push"),
+                colored_btn(
+                    PURPLE,
+                    PURPLE_HOVER,
+                    PURPLE_PRESS,
+                    Some(48.0),
+                    true,
+                    on_click(context, move || Msg::OpenRunProject(i)),
+                )
+                .content("Run"),
+                colored_btn(
+                    WEBSTORM,
+                    WEBSTORM_HOVER,
+                    WEBSTORM_PRESS,
+                    Some(82.0),
+                    true,
+                    on_click(context, move || Msg::OpenWebStorm(i)),
+                )
+                .content("WebStorm"),
+            ));
+
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.0)
+            .margin(Thickness::xy(2.0, 2.0))
+            .children((pin_btn, info_grid, actions))
     }
 
-    fn log_view(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-            ui.add(
-                TextEdit::multiline(&mut self.log.as_str())
-                    .font(TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(8),
-            );
-        });
+    fn archived_project_row(&self, context: &ViewContext<Self>, i: usize, now: i64) -> View {
+        let project = &self.projects[i];
+        let mut name = util::format_name_from_path(&project.path);
+        if project.version != "latest" {
+            name.push_str(&format!(" (v{})", project.version));
+        }
+        let age_badge = if let Some(age) = util::format_inactive_age(project.archived_at, now) {
+            format!("[archived {age}]")
+        } else if let Some(age) = util::format_inactive_age(project.last_touched, now) {
+            format!("[{age}]")
+        } else {
+            String::new()
+        };
+
+        let left_info = Grid::new()
+            .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+            .column_spacing(6.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(0)
+            .children((
+                TextBlock::new()
+                    .text(name)
+                    .font_size(13.5)
+                    .foreground(self.muted_color())
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(0),
+                TextBlock::new()
+                    .text(age_badge)
+                    .font_size(11.5)
+                    .foreground(self.muted_color())
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1),
+                TextBlock::new()
+                    .text(format!("({})", project.path))
+                    .font_size(11.5)
+                    .foreground(self.muted_color())
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .max_lines(1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(2)
+                    .tooltip(project.path.clone()),
+            ));
+
+        let actions = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(4.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_column(1)
+            .children((
+                colored_btn(
+                    GREEN,
+                    GREEN_HOVER,
+                    GREEN_PRESS,
+                    Some(68.0),
+                    true,
+                    on_click(context, move || Msg::RestoreProject(i)),
+                )
+                .content("Restore"),
+                colored_btn(
+                    RED,
+                    RED_HOVER,
+                    RED_PRESS,
+                    Some(46.0),
+                    true,
+                    on_click(context, move || Msg::RequestDeleteProject(i)),
+                )
+                .content("Del"),
+            ));
+
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.0)
+            .margin(Thickness::xy(2.0, 2.0))
+            .children((left_info, actions))
     }
 
-    // ---- clone / push / webstorm ----------------------------------------------------------------
+    fn log_view(&self, _context: &ViewContext<Self>) -> View {
+        let display_log = if self.log.is_empty() {
+            "Ready."
+        } else {
+            log_tail(&self.log, 65_536)
+        };
+
+        Border::new()
+            .background(ThemeBrush::CardBackground)
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(CornerRadius::uniform(8.0))
+            .padding(Thickness::uniform(8.0))
+            .grid_row(3)
+            .content(
+                ScrollViewer::new()
+                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                    .content(
+                        TextBlock::new()
+                            .text(display_log)
+                            .font_size(12.0)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .is_text_selection_enabled(true),
+                    ),
+            )
+    }
+
+    // ---- dialogs ------------------------------------------------------------------------------
+
+    fn project_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(d) = self.project_dialog.as_ref() else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        let title = if d.index.is_some() { "Edit Project" } else { "Add New Project" };
+        let fetch_label = d.busy.unwrap_or("Fetch Info");
+
+        let fetch_row = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .children((
+                ProgressRing::new()
+                    .width(20.0)
+                    .height(20.0)
+                    .is_active(d.busy.is_some())
+                    .vertical_alignment(VerticalAlignment::Center),
+                colored_btn(
+                    BLUE,
+                    BLUE_HOVER,
+                    BLUE_PRESS,
+                    None,
+                    d.busy.is_none(),
+                    on_click(context, || Msg::ProjectFetchInfo),
+                )
+                .content(fetch_label),
+            ));
+
+        let mut rows: Vec<KeyedView> = vec![
+            KeyedView::new(
+                "input_row",
+                StackPanel::new().spacing(4.0).children((
+                    TextBlock::new().text("ID / URL / Title:").font_size(12.5),
+                    TextBox::new()
+                        .text(&d.input)
+                        .placeholder_text("Script ID, Apps Script editor URL, or standalone title")
+                        .on_text_changed(context.callback(Msg::ProjectInputChanged)),
+                )),
+            ),
+            KeyedView::new("fetch_row", fetch_row),
+        ];
+
+        if d.loaded {
+            let selected_ver = d.versions.iter().position(|v| v == &d.version).or(Some(0));
+            rows.push(KeyedView::new(
+                "title_row",
+                StackPanel::new().spacing(4.0).children((
+                    TextBlock::new().text("Script Title:").font_size(12.5),
+                    TextBox::new()
+                        .text(&d.title)
+                        .on_text_changed(context.callback(Msg::ProjectTitleChanged)),
+                )),
+            ));
+            rows.push(KeyedView::new(
+                "version_row",
+                StackPanel::new().spacing(4.0).children((
+                    TextBlock::new().text("Version:").font_size(12.5),
+                    ComboBox::new()
+                        .items_source(d.versions.iter().map(String::as_str))
+                        .selected_index(selected_ver)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_selection_changed(context.callback(Msg::ProjectVersionSelected)),
+                )),
+            ));
+            rows.push(KeyedView::new(
+                "desc_row",
+                StackPanel::new().spacing(2.0).children((
+                    TextBlock::new().text("Description:").font_size(12.5),
+                    TextBlock::new()
+                        .text(describe(d.descriptions.get(&d.version)))
+                        .font_size(12.0)
+                        .foreground(self.muted_color())
+                        .text_wrapping(TextWrapping::Wrap),
+                )),
+            ));
+            rows.push(KeyedView::new(
+                "path_row",
+                StackPanel::new().spacing(4.0).children((
+                    TextBlock::new().text("Local Path:").font_size(12.5),
+                    TextBox::new()
+                        .text(&d.path)
+                        .on_text_changed(context.callback(Msg::ProjectPathChanged)),
+                )),
+            ));
+        }
+
+        let mut dialog = ContentDialog::new()
+            .is_open(open)
+            .title(title)
+            .close_button_text("Cancel")
+            .on_closed(context.callback(Msg::ProjectDialogClosed));
+        if d.loaded {
+            dialog = dialog.primary_button_text("Save Project").is_primary_button_enabled(true);
+        }
+
+        dialog.content(
+            StackPanel::new()
+                .spacing(10.0)
+                .min_width(440.0)
+                .keyed_children(rows),
+        )
+    }
+
+    fn search_match_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(d) = self.project_dialog.as_ref().filter(|d| !d.matches.is_empty()) else {
+            return ContentDialog::new().is_open(false).into();
+        };
+
+        if d.matches.len() == 1 {
+            let script = &d.matches[0];
+            ContentDialog::new()
+                .is_open(open)
+                .title("Confirm Project")
+                .primary_button_text("Yes")
+                .close_button_text("No")
+                .on_closed(context.callback(Msg::SearchMatchClosed))
+                .content(StackPanel::new().spacing(6.0).min_width(420.0).children((
+                    TextBlock::new().text("Is this the right project?"),
+                    TextBlock::new()
+                        .text(format!("Title: {}", script.name))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .text_wrapping(TextWrapping::Wrap),
+                    TextBlock::new()
+                        .text(format!("ID: {}", script.id))
+                        .font_size(12.0)
+                        .foreground(self.muted_color())
+                        .is_text_selection_enabled(true),
+                )))
+        } else {
+            let items = d.matches.iter().enumerate().map(|(i, s)| {
+                KeyedView::new(
+                    format!("match:{i}:{}", s.id),
+                    ListViewItem::new().tag(s.id.clone()).content(
+                        TextBlock::new()
+                            .text(format!("{}  —  {}", s.name, s.id))
+                            .text_trimming(TextTrimming::CharacterEllipsis),
+                    ),
+                )
+            });
+
+            ContentDialog::new()
+                .is_open(open)
+                .title("Choose Project")
+                .primary_button_text("Use Selected")
+                .close_button_text("Cancel")
+                .on_closed(context.callback(Msg::SearchMatchClosed))
+                .content(StackPanel::new().spacing(8.0).min_width(480.0).children((
+                    TextBlock::new()
+                        .text(format!("{} projects match. Pick the right one:", d.matches.len())),
+                    ListView::new()
+                        .selection_mode(ListViewSelectionMode::Single)
+                        .selected_index(Some(d.picked))
+                        .max_height(260.0)
+                        .on_selection_changed(context.callback(Msg::SearchMatchSelected))
+                        .collection_slot(ListViewSlot::Items, items),
+                )))
+        }
+    }
+
+    fn settings_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(d) = self.settings_dialog.as_ref() else {
+            return ContentDialog::new().is_open(false).into();
+        };
+
+        let auto_archive_row = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((
+                CheckBox::new()
+                    .is_checked(d.auto_archive_enabled)
+                    .on_is_checked_changed(context.callback(Msg::SettingsAutoArchiveToggled))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content("Archive untouched scripts after"),
+                TextBox::new()
+                    .text(&d.auto_archive_days)
+                    .is_enabled(d.auto_archive_enabled)
+                    .width(64.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .on_text_changed(context.callback(Msg::SettingsAutoArchiveDaysChanged)),
+                TextBlock::new()
+                    .text("days")
+                    .vertical_alignment(VerticalAlignment::Center),
+            ));
+
+        let auto_delete_row = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((
+                CheckBox::new()
+                    .is_checked(d.auto_delete_archived_enabled)
+                    .on_is_checked_changed(context.callback(Msg::SettingsAutoDeleteToggled))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content("Delete from archive list after"),
+                TextBox::new()
+                    .text(&d.auto_delete_archived_days)
+                    .is_enabled(d.auto_delete_archived_enabled)
+                    .width(64.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .on_text_changed(context.callback(Msg::SettingsAutoDeleteDaysChanged)),
+                TextBlock::new()
+                    .text("days")
+                    .vertical_alignment(VerticalAlignment::Center),
+            ));
+
+        ContentDialog::new()
+            .is_open(open)
+            .title("Settings")
+            .primary_button_text("Save")
+            .close_button_text("Cancel")
+            .on_closed(context.callback(Msg::SettingsDialogClosed))
+            .content(StackPanel::new().spacing(8.0).min_width(440.0).children((
+                TextBlock::new()
+                    .text("Files/folders to keep on Clone Ulang")
+                    .font_weight(FontWeight::SEMI_BOLD),
+                TextBlock::new()
+                    .text("One per line, relative to the project folder.\nExamples: .idea, tsconfig.json, docs/notes.txt")
+                    .font_size(12.0)
+                    .foreground(self.muted_color())
+                    .text_wrapping(TextWrapping::Wrap),
+                TextBox::new()
+                    .text(&d.preserved_text)
+                    .accepts_return(true)
+                    .text_wrapping(TextWrapping::NoWrap)
+                    .height(140.0)
+                    .on_text_changed(context.callback(Msg::SettingsPreservedChanged)),
+                Rectangle::new()
+                    .height(1.0)
+                    .fill(self.divider_color())
+                    .margin(Thickness::xy(0.0, 4.0)),
+                TextBlock::new()
+                    .text("Auto-Archive")
+                    .font_weight(FontWeight::SEMI_BOLD),
+                auto_archive_row,
+                auto_delete_row,
+                TextBlock::new()
+                    .text("Checks ASPM actions and local file modified times. Pinned scripts are excluded. Local folders on disk are never deleted.")
+                    .font_size(12.0)
+                    .foreground(self.muted_color())
+                    .text_wrapping(TextWrapping::Wrap),
+                Button::new()
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
+                    .on_click(on_click(context, || Msg::SettingsResetDefault))
+                    .content("Reset Default"),
+            )))
+    }
+
+    fn run_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(d) = self.run_dialog.as_ref() else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        let project_name = self
+            .projects
+            .get(d.index)
+            .map(|p| util::format_name_from_path(&p.path))
+            .unwrap_or_default();
+
+        let hint = match d.functions.iter().find(|(n, _)| *n == d.name.trim()) {
+            Some((_, file)) => format!("in {file}.gs"),
+            None => "Not in the local clone: the extension will search every file".into(),
+        };
+
+        let filtered = filtered_run_functions(d);
+        let selected_idx = filtered.iter().position(|(n, _)| *n == d.name.trim());
+
+        let mut children: Vec<KeyedView> = vec![
+            KeyedView::new(
+                "fn_input",
+                StackPanel::new().spacing(4.0).children((
+                    TextBlock::new().text("Function:").font_size(12.5),
+                    TextBox::new()
+                        .text(&d.name)
+                        .placeholder_text("Enter or pick a function name")
+                        .on_text_changed(context.callback(Msg::RunNameChanged)),
+                    TextBlock::new()
+                        .text(hint)
+                        .font_size(12.0)
+                        .foreground(self.muted_color())
+                        .text_wrapping(TextWrapping::Wrap),
+                )),
+            ),
+        ];
+
+        if !d.functions.is_empty() {
+            let list_items = filtered.iter().map(|(name, file)| {
+                KeyedView::new(
+                    format!("fn:{name}:{file}"),
+                    ListViewItem::new()
+                        .tag(name.clone())
+                        .content(TextBlock::new().text(format!("{name}   ({file}.gs)"))),
+                )
+            });
+            children.push(KeyedView::new(
+                "fn_list",
+                Border::new()
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .content(
+                        ListView::new()
+                            .selection_mode(ListViewSelectionMode::Single)
+                            .selected_index(selected_idx)
+                            .max_height(180.0)
+                            .on_selection_changed(context.callback(Msg::RunFunctionPicked))
+                            .collection_slot(ListViewSlot::Items, list_items),
+                    ),
+            ));
+        }
+
+        children.push(KeyedView::new(
+            "reload_cb",
+            CheckBox::new()
+                .is_checked(d.reload)
+                .on_is_checked_changed(context.callback(Msg::RunReloadToggled))
+                .content("Reload the editor tab first (picks up pushed code)"),
+        ));
+
+        ContentDialog::new()
+            .is_open(open)
+            .title(format!("Run Function - {project_name}"))
+            .primary_button_text("Run in Chrome")
+            .close_button_text("Cancel")
+            .on_closed(context.callback(Msg::RunDialogClosed))
+            .content(StackPanel::new().spacing(8.0).min_width(440.0).keyed_children(children))
+    }
+
+    fn delete_confirm_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(index) = self.delete_confirm.filter(|&i| i < self.projects.len()) else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        let name = util::format_name_from_path(&self.projects[index].path);
+        ContentDialog::new()
+            .is_open(open)
+            .title("Confirm")
+            .primary_button_text("Delete")
+            .close_button_text("Cancel")
+            .on_closed(context.callback(Msg::DeleteConfirmClosed))
+            .content(StackPanel::new().spacing(6.0).children((
+                TextBlock::new()
+                    .text(format!("Delete \"{name}\" from the list?"))
+                    .text_wrapping(TextWrapping::Wrap),
+                TextBlock::new()
+                    .text("The project folder on disk is not touched.")
+                    .font_size(12.0)
+                    .foreground(self.muted_color()),
+            )))
+    }
+
+    fn push_prompt_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some((job, prompt)) = &self.push_prompt else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        let prompt = *prompt;
+        let (yes, no) = match prompt {
+            clasp::PushPrompt::ManifestOverwrite => ("Push & Overwrite", "Skip Push"),
+            clasp::PushPrompt::Login => ("Login", "Cancel"),
+            clasp::PushPrompt::EnableApi => ("Retry Push", "Cancel"),
+        };
+
+        let mut items: Vec<KeyedView> = vec![
+            KeyedView::new(
+                "name",
+                TextBlock::new().text(&job.name).font_weight(FontWeight::SEMI_BOLD),
+            ),
+            KeyedView::new(
+                "question",
+                TextBlock::new()
+                    .text(prompt.question())
+                    .text_wrapping(TextWrapping::Wrap),
+            ),
+        ];
+        if prompt == clasp::PushPrompt::EnableApi {
+            items.push(KeyedView::new(
+                "api_link",
+                HyperlinkButton::new()
+                    .on_click(on_click(context, || Msg::PushPromptOpenUrl))
+                    .content(clasp::APPS_SCRIPT_SETTINGS_URL),
+            ));
+        }
+
+        ContentDialog::new()
+            .is_open(open)
+            .title(prompt.title())
+            .primary_button_text(yes)
+            .close_button_text(no)
+            .on_closed(context.callback(Msg::PushPromptClosed))
+            .content(StackPanel::new().spacing(8.0).min_width(400.0).keyed_children(items))
+    }
+
+    fn message_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some((title, body)) = self.messages.front() else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        ContentDialog::new()
+            .is_open(open)
+            .title(title.as_str())
+            .close_button_text("OK")
+            .on_closed(context.callback(|_| Msg::MessageClosed))
+            .content(
+                TextBlock::new()
+                    .text(body.as_str())
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true)
+                    .max_width(440.0),
+            )
+    }
+
+    // ---- clone / push / webstorm --------------------------------------------------------------
 
     /// Clone Ulang for one project row.
     fn start_clone(&mut self, index: usize) {
@@ -1012,24 +2203,6 @@ impl AspmApp {
             n.send(AppEvent::CloneFinished(project.path.clone()));
         });
     }
-
-    // Multi-select version, disabled together with the checkboxes:
-    // fn start_clone(&mut self) {
-    //     let selected: Vec<Project> =
-    //         self.projects.iter().zip(&self.checked).filter(|(_, c)| **c).map(|(p, _)| p.clone()).collect();
-    //     if selected.is_empty() {
-    //         self.messages.push_back(("Warning".into(), "No projects selected!".into()));
-    //         return;
-    //     }
-    //     self.cloning = true;
-    //     let preserved = self.preserved.clone();
-    //     let n = self.notifier.clone();
-    //     thread::spawn(move || {
-    //         clone_projects(&selected, &preserved, &n);
-    //         n.send(AppEvent::CloneFinished);
-    //         n.message("Done", "Selected projects processed!");
-    //     });
-    // }
 
     fn start_push(&mut self, index: usize) {
         let path = PathBuf::from(&self.projects[index].path);
@@ -1052,16 +2225,26 @@ impl AspmApp {
         if !path.is_dir() {
             self.messages.push_back((
                 "Folder Not Found".into(),
-                format!("Project folder does not exist yet:\n{}\n\nRun 'Clone Ulang' first.", path.display()),
+                format!(
+                    "Project folder does not exist yet:\n{}\n\nRun 'Clone Ulang' first.",
+                    path.display()
+                ),
             ));
             return;
         }
         let Some(webstorm) = util::find_webstorm() else {
-            self.messages.push_back(("WebStorm Not Found".into(), "Could not find WebStorm on this computer.".into()));
+            self.messages.push_back((
+                "WebStorm Not Found".into(),
+                "Could not find WebStorm on this computer.".into(),
+            ));
             return;
         };
         use std::os::windows::process::CommandExt;
-        match std::process::Command::new(&webstorm).arg(&path).creation_flags(0x0800_0000).spawn() {
+        match std::process::Command::new(&webstorm)
+            .arg(&path)
+            .creation_flags(0x0800_0000)
+            .spawn()
+        {
             Ok(_) => {
                 self.touch_project(index);
                 self.notifier.log(format!("Opening in WebStorm: {}", path.display()));
@@ -1070,7 +2253,7 @@ impl AspmApp {
         }
     }
 
-    // ---- add / edit project ---------------------------------------------------------------------
+    // ---- add / edit project -------------------------------------------------------------------
 
     fn open_project_dialog(&mut self, index: Option<usize>) {
         let saved = index.map(|i| self.projects[i].clone());
@@ -1097,10 +2280,15 @@ impl AspmApp {
     fn fetch_info(&mut self) {
         self.generation += 1;
         let generation = self.generation;
-        let Some(dialog) = self.project_dialog.as_mut() else { return };
+        let Some(dialog) = self.project_dialog.as_mut() else {
+            return;
+        };
         let mut text = dialog.input.trim().to_string();
         if text.is_empty() {
-            self.messages.push_back(("Error".into(), "Please enter a Script ID, editor URL or title first".into()));
+            self.messages.push_back((
+                "Error".into(),
+                "Please enter a Script ID, editor URL or title first".into(),
+            ));
             return;
         }
         if let Some(id) = util::script_id_from_url(&text) {
@@ -1113,7 +2301,8 @@ impl AspmApp {
         if !util::looks_like_script_id(&text) {
             dialog.busy = Some("Searching...");
             thread::spawn(move || {
-                let result = clasp::list_scripts().map(|scripts| util::find_scripts_by_title(&text, &scripts));
+                let result =
+                    clasp::list_scripts().map(|scripts| util::find_scripts_by_title(&text, &scripts));
                 n.send(AppEvent::Searched { generation, result });
             });
             return;
@@ -1131,12 +2320,20 @@ impl AspmApp {
     }
 
     fn on_fetched(&mut self, generation: u64, title: String, versions: clasp::Versions) {
-        let saved_version = self.project_dialog.as_ref().and_then(|d| d.index).map(|i| self.projects[i].version.clone());
-        let Some(d) = self.project_dialog.as_mut().filter(|d| d.generation == generation) else { return };
+        let saved_version = self
+            .project_dialog
+            .as_ref()
+            .and_then(|d| d.index)
+            .and_then(|i| self.projects.get(i))
+            .map(|p| p.version.clone());
+        let Some(d) = self.project_dialog.as_mut().filter(|d| d.generation == generation) else {
+            return;
+        };
         d.busy = None;
         d.loaded = true;
         d.title = title;
-        d.version = saved_version.filter(|v| versions.list.contains(v)).unwrap_or_else(|| "latest".into());
+        d.version =
+            saved_version.filter(|v| versions.list.contains(v)).unwrap_or_else(|| "latest".into());
         d.versions = versions.list;
         d.descriptions = versions.descriptions;
         if d.keep_saved_path {
@@ -1147,7 +2344,9 @@ impl AspmApp {
     }
 
     fn on_searched(&mut self, generation: u64, result: Result<Vec<Script>, String>) {
-        let Some(d) = self.project_dialog.as_mut().filter(|d| d.generation == generation) else { return };
+        let Some(d) = self.project_dialog.as_mut().filter(|d| d.generation == generation) else {
+            return;
+        };
         d.busy = None;
         match result {
             Ok(matches) if matches.is_empty() => self.messages.push_back((
@@ -1168,7 +2367,9 @@ impl AspmApp {
     }
 
     fn use_script(&mut self, script: Script) {
-        let Some(d) = self.project_dialog.as_mut() else { return };
+        let Some(d) = self.project_dialog.as_mut() else {
+            return;
+        };
         d.matches.clear();
         if d.index.is_some() {
             // Editing: swap in the new ID and let the normal fetch fill title/version/path
@@ -1182,13 +2383,19 @@ impl AspmApp {
                 self.restore_project(existing_idx);
                 self.project_dialog = None;
             } else {
-                self.messages.push_back(("Already Added".into(), format!("\"{}\" is already in the project list.", script.name)));
+                self.messages.push_back((
+                    "Already Added".into(),
+                    format!("\"{}\" is already in the project list.", script.name),
+                ));
             }
             return;
         }
         self.projects.push(Project {
             id: script.id.clone(),
-            path: Path::new(DEFAULT_DIR).join(util::to_kebab_case(&script.name)).to_string_lossy().into_owned(),
+            path: Path::new(DEFAULT_DIR)
+                .join(util::to_kebab_case(&script.name))
+                .to_string_lossy()
+                .into_owned(),
             version: "latest".into(),
             archived: false,
             archived_at: None,
@@ -1201,10 +2408,13 @@ impl AspmApp {
     }
 
     fn save_project(&mut self) {
-        let Some(d) = self.project_dialog.as_ref() else { return };
+        let Some(d) = self.project_dialog.as_ref() else {
+            return;
+        };
         let (archived, archived_at, pinned) = d
             .index
-            .map(|i| (self.projects[i].archived, self.projects[i].archived_at, self.projects[i].pinned))
+            .and_then(|i| self.projects.get(i))
+            .map(|p| (p.archived, p.archived_at, p.pinned))
             .unwrap_or((false, None, false));
         let project = Project {
             id: d.input.trim().to_string(),
@@ -1220,265 +2430,81 @@ impl AspmApp {
             return;
         }
         match d.index {
-            Some(i) => self.projects[i] = project,
-            None => self.projects.push(project),
+            Some(i) if i < self.projects.len() => self.projects[i] = project,
+            _ => self.projects.push(project),
         }
         self.save_projects();
         self.project_dialog = None;
     }
 
-    fn project_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(d) = self.project_dialog.as_mut() else { return };
-        let title = if d.index.is_some() { "Edit Project" } else { "Add New Project" };
-        let (mut fetch, mut save, mut close) = (false, false, false);
+    // ---- settings -----------------------------------------------------------------------------
 
-        Modal::new(Id::unique("project_dialog")).show(ctx, |ui| {
-            ui.set_width(520.0);
-            ui.heading(title);
-            ui.add_space(6.0);
-            egui::Grid::new("project_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                ui.label("ID / URL / Title:");
-                let input = ui.add(TextEdit::singleline(&mut d.input).desired_width(380.0));
-                if d.index.is_none() && !d.loaded && d.input.is_empty() {
-                    input.request_focus();
-                }
-                if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    fetch = true;
-                }
-                ui.end_row();
-
-                ui.label("");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = d.busy.unwrap_or("Fetch Info");
-                    if ui.add_enabled(d.busy.is_none(), colored(label, BLUE)).clicked() {
-                        fetch = true;
-                    }
-                });
-                ui.end_row();
-
-                if d.loaded {
-                    ui.label("Script Title:");
-                    let title_changed = ui.add(TextEdit::singleline(&mut d.title).desired_width(380.0)).changed();
-                    ui.end_row();
-
-                    ui.label("Version:");
-                    let mut version_changed = false;
-                    egui::ComboBox::from_id_salt("version").width(380.0).selected_text(d.version.clone()).show_ui(ui, |ui| {
-                        for v in &d.versions {
-                            version_changed |= ui.selectable_value(&mut d.version, v.clone(), v).changed();
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Description:");
-                    ui.label(RichText::new(describe(d.descriptions.get(&d.version))).weak());
-                    ui.end_row();
-
-                    if title_changed || version_changed {
-                        update_path(d);
-                    }
-                    ui.label("Local Path:");
-                    ui.add(TextEdit::singleline(&mut d.path).desired_width(380.0));
-                    ui.end_row();
-                }
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if d.loaded && colored_button(ui, "Save Project", GREEN, 0.0).clicked() {
-                        save = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        });
-
-        // Title search results
-        let mut chosen = None;
-        let mut dismiss = false;
-        if d.matches.len() == 1 {
-            let script = d.matches[0].clone();
-            Modal::new(Id::unique("confirm_project")).show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.heading("Confirm Project");
-                ui.label("Is this the right project?");
-                ui.add_space(4.0);
-                ui.label(format!("Title: {}", script.name));
-                ui.label(RichText::new(format!("ID: {}", script.id)).monospace().size(11.5));
-                ui.add_space(8.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if colored_button(ui, "Yes", GREEN, 60.0).clicked() {
-                        chosen = Some(script.clone());
-                    }
-                    if ui.button("No").clicked() {
-                        dismiss = true;
-                    }
-                });
-            });
-        } else if d.matches.len() > 1 {
-            Modal::new(Id::unique("pick_project")).show(ctx, |ui| {
-                ui.set_width(560.0);
-                ui.heading("Choose Project");
-                ui.label(format!("{} projects match. Pick the right one:", d.matches.len()));
-                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for (i, s) in d.matches.iter().enumerate() {
-                        let row = ui.selectable_label(i == d.picked, format!("{}  —  {}", s.name, s.id));
-                        if row.clicked() {
-                            d.picked = i;
-                        }
-                        if row.double_clicked() {
-                            chosen = Some(s.clone());
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if colored_button(ui, "Use Selected", GREEN, 0.0).clicked() {
-                        chosen = Some(d.matches[d.picked].clone());
-                    }
-                    if ui.button("Cancel").clicked() {
-                        dismiss = true;
-                    }
-                });
-            });
-        }
-        if dismiss {
-            d.matches.clear();
-        }
-
-        if let Some(script) = chosen {
-            self.use_script(script);
-        } else if fetch {
-            self.fetch_info();
-        } else if save {
-            self.save_project();
-        } else if close {
-            self.project_dialog = None;
-        }
-    }
-
-    // ---- settings ---------------------------------------------------------------------------------
-
-    fn settings_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(d) = self.settings_dialog.as_mut() else { return };
-        let (mut save, mut close) = (false, false);
-        Modal::new(Id::unique("settings")).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label(RichText::new("Files/folders to keep on Clone Ulang").strong());
-            ui.label(RichText::new("One per line, relative to the project folder.\nExamples: .idea, tsconfig.json, docs/notes.txt").weak().small());
-            ui.add(TextEdit::multiline(&mut d.preserved_text).font(TextStyle::Monospace).desired_rows(9).desired_width(f32::INFINITY));
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(RichText::new("Auto-Archive").strong());
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.auto_archive_enabled, "Archive untouched scripts after");
-                ui.add_enabled(
-                    d.auto_archive_enabled,
-                    TextEdit::singleline(&mut d.auto_archive_days).desired_width(48.0),
-                );
-                ui.label("days");
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.auto_delete_archived_enabled, "Delete from archive list after");
-                ui.add_enabled(
-                    d.auto_delete_archived_enabled,
-                    TextEdit::singleline(&mut d.auto_delete_archived_days).desired_width(48.0),
-                );
-                ui.label("days");
-            });
-            ui.label(
-                RichText::new(
-                    "Checks ASPM actions and local file modified times. Pinned scripts are excluded. Local folders on disk are never deleted.",
-                )
-                .weak()
-                .small(),
-            );
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Reset Default").clicked() {
-                    d.preserved_text = DEFAULT_PRESERVED.join("\n");
-                    d.auto_archive_enabled = true;
-                    d.auto_archive_days = DEFAULT_AUTO_ARCHIVE_DAYS.to_string();
-                    d.auto_delete_archived_enabled = true;
-                    d.auto_delete_archived_days = DEFAULT_ARCHIVE_DELETE_DAYS.to_string();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if colored_button(ui, "Save", GREEN, 70.0).clicked() {
-                        save = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        });
-
-        if save {
-            let mut entries: Vec<String> = Vec::new();
-            let mut seen = Vec::new();
-            for line in d.preserved_text.lines() {
-                let entry = line.trim();
-                let key = clean::normalize_entry(entry);
-                if !entry.is_empty() && !seen.contains(&key) {
-                    seen.push(key);
-                    entries.push(entry.to_string());
-                }
+    fn apply_settings_dialog(&mut self) {
+        let Some(d) = self.settings_dialog.as_ref() else {
+            return;
+        };
+        let mut entries: Vec<String> = Vec::new();
+        let mut seen = Vec::new();
+        for line in d.preserved_text.lines() {
+            let entry = line.trim();
+            let key = clean::normalize_entry(entry);
+            if !entry.is_empty() && !seen.contains(&key) {
+                seen.push(key);
+                entries.push(entry.to_string());
             }
-            // clasp clone refuses to run in a folder that still has this file
-            if seen.contains(&clean::normalize_entry(".clasp.json")) {
-                self.messages.push_back(("Error".into(), ".clasp.json can't be kept: clasp clone fails if it already exists.".into()));
+        }
+        // clasp clone refuses to run in a folder that still has this file
+        if seen.contains(&clean::normalize_entry(".clasp.json")) {
+            self.messages.push_back((
+                "Error".into(),
+                ".clasp.json can't be kept: clasp clone fails if it already exists.".into(),
+            ));
+            return;
+        }
+        let days = match d.auto_archive_days.trim().parse::<u32>() {
+            Ok(n) if n >= 1 => n,
+            _ if !d.auto_archive_enabled => self.settings.auto_archive_days.max(1),
+            _ => {
+                self.messages.push_back((
+                    "Error".into(),
+                    "Auto-archive duration must be a whole number of at least 1 day.".into(),
+                ));
                 return;
             }
-            let days = match d.auto_archive_days.trim().parse::<u32>() {
-                Ok(n) if n >= 1 => n,
-                _ if !d.auto_archive_enabled => self.settings.auto_archive_days.max(1),
-                _ => {
-                    self.messages.push_back((
-                        "Error".into(),
-                        "Auto-archive duration must be a whole number of at least 1 day.".into(),
-                    ));
-                    return;
-                }
-            };
-            let delete_days = match d.auto_delete_archived_days.trim().parse::<u32>() {
-                Ok(n) if n >= 1 => n,
-                _ if !d.auto_delete_archived_enabled => self.settings.auto_delete_archived_days.max(1),
-                _ => {
-                    self.messages.push_back((
-                        "Error".into(),
-                        "Auto-delete archive duration must be a whole number of at least 1 day.".into(),
-                    ));
-                    return;
-                }
-            };
-            let new_settings = Settings {
-                preserved: entries,
-                auto_archive_enabled: d.auto_archive_enabled,
-                auto_archive_days: days,
-                auto_delete_archived_enabled: d.auto_delete_archived_enabled,
-                auto_delete_archived_days: delete_days,
-            };
-            match config::save_settings(&new_settings) {
-                Ok(()) => {
-                    self.settings = new_settings;
-                    self.settings_dialog = None;
-                    self.purge_expired_archived();
-                    self.schedule_auto_archive_check();
-                    self.broadcast_state();
-                }
-                Err(e) => self.messages.push_back(("Error".into(), format!("Could not save settings:\n{e}"))),
+        };
+        let delete_days = match d.auto_delete_archived_days.trim().parse::<u32>() {
+            Ok(n) if n >= 1 => n,
+            _ if !d.auto_delete_archived_enabled => self.settings.auto_delete_archived_days.max(1),
+            _ => {
+                self.messages.push_back((
+                    "Error".into(),
+                    "Auto-delete archive duration must be a whole number of at least 1 day.".into(),
+                ));
+                return;
             }
-        } else if close {
-            self.settings_dialog = None;
+        };
+        let new_settings = Settings {
+            preserved: entries,
+            auto_archive_enabled: d.auto_archive_enabled,
+            auto_archive_days: days,
+            auto_delete_archived_enabled: d.auto_delete_archived_enabled,
+            auto_delete_archived_days: delete_days,
+        };
+        match config::save_settings(&new_settings) {
+            Ok(()) => {
+                self.settings = new_settings;
+                self.settings_dialog = None;
+                self.purge_expired_archived();
+                self.schedule_auto_archive_check();
+                self.broadcast_state();
+            }
+            Err(e) => self
+                .messages
+                .push_back(("Error".into(), format!("Could not save settings:\n{e}"))),
         }
     }
 
-    // ---- run in Chrome ------------------------------------------------------------------------------
+    // ---- run in Chrome ------------------------------------------------------------------------
 
     fn open_run_dialog(&mut self, index: usize) {
         let path = PathBuf::from(&self.projects[index].path);
@@ -1487,79 +2513,40 @@ impl AspmApp {
         self.run_dialog = Some(RunDialog { index, functions, name, reload: true });
     }
 
-    fn run_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(d) = self.run_dialog.as_mut() else { return };
-        let project_name = util::format_name_from_path(&self.projects[d.index].path);
-        let (mut run, mut close) = (false, false);
-        Modal::new(Id::unique("run_dialog")).show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.heading(format!("Run Function - {project_name}"));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Function:");
-                let edit = ui.add(TextEdit::singleline(&mut d.name).desired_width(360.0));
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    run = true;
-                }
-            });
-            let hint = match d.functions.iter().find(|(n, _)| *n == d.name.trim()) {
-                Some((_, file)) => format!("in {file}.gs"),
-                None => "Not in the local clone: the extension will search every file".into(),
-            };
-            ui.label(RichText::new(hint).weak().small());
-
-            if !d.functions.is_empty() {
-                let filter = d.name.trim().to_lowercase();
-                let exact = d.functions.iter().any(|(n, _)| *n == d.name.trim());
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ScrollArea::vertical().max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
-                        for (name, file) in &d.functions {
-                            if !exact && !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-                                continue;
-                            }
-                            let row = ui.selectable_label(*name == d.name.trim(), format!("{name}   ({file}.gs)"));
-                            if row.clicked() {
-                                d.name = name.clone();
-                            }
-                            if row.double_clicked() {
-                                run = true;
-                            }
-                        }
-                    });
-                });
-            }
-
-            ui.checkbox(&mut d.reload, "Reload the editor tab first (picks up pushed code)");
-            ui.add_space(6.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if colored_button(ui, "Run in Chrome", PURPLE, 0.0).clicked() {
-                    run = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
-            });
-        });
-
-        if run {
-            let name = d.name.trim().to_string();
-            let valid = regex::Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap().is_match(&name);
-            if !valid {
-                self.messages.push_back(("Error".into(), "Enter a function name".into()));
-                return;
-            }
-            let hint = d.functions.iter().find(|(n, _)| *n == name).map(|(_, f)| f.clone()).unwrap_or_default();
-            let (index, reload, project) = (d.index, d.reload, self.projects[d.index].clone());
-            if self.run_function(&project, &name, &hint, reload) {
-                self.touch_project(index);
-                self.run_dialog = None;
-            }
-        } else if close {
+    fn submit_run_dialog(&mut self) {
+        let Some(d) = self.run_dialog.as_ref() else {
+            return;
+        };
+        let name = d.name.trim().to_string();
+        let valid = regex::Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap().is_match(&name);
+        if !valid {
+            self.messages.push_back(("Error".into(), "Enter a function name".into()));
+            return;
+        }
+        let hint = d
+            .functions
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, f)| f.clone())
+            .unwrap_or_default();
+        let Some(project) = self.projects.get(d.index).cloned() else {
+            self.run_dialog = None;
+            return;
+        };
+        let (index, reload) = (d.index, d.reload);
+        if self.run_function(&project, &name, &hint, reload) {
+            self.touch_project(index);
             self.run_dialog = None;
         }
     }
 
-    fn dispatch_run(&mut self, project: &Project, name: &str, file_hint: &str, reload: bool) -> Result<(), (&'static str, String)> {
+    fn dispatch_run(
+        &mut self,
+        project: &Project,
+        name: &str,
+        file_hint: &str,
+        reload: bool,
+    ) -> Result<(), (&'static str, String)> {
         let Some(target) = self.bridge.as_ref().and_then(|b| b.pick(&project.id)) else {
             return Err((
                 "Chrome Not Connected",
@@ -1571,8 +2558,14 @@ impl AspmApp {
         };
         let request_id = format!("{:08x}", rand_u32());
         let label = format!("{} > {name}()", util::format_name_from_path(&project.path));
-        let msg = json!({"type": "run", "id": request_id, "scriptId": project.id, "functionName": name,
-                         "fileHint": file_hint, "reload": reload});
+        let msg = json!({
+            "type": "run",
+            "id": request_id,
+            "scriptId": project.id,
+            "functionName": name,
+            "fileHint": file_hint,
+            "reload": reload
+        });
         if !target.send(&msg) {
             return Err(("Chrome Bridge Error", "Chrome disconnected".into()));
         }
@@ -1582,7 +2575,13 @@ impl AspmApp {
         Ok(())
     }
 
-    fn run_function(&mut self, project: &Project, name: &str, file_hint: &str, reload: bool) -> bool {
+    fn run_function(
+        &mut self,
+        project: &Project,
+        name: &str,
+        file_hint: &str,
+        reload: bool,
+    ) -> bool {
         match self.dispatch_run(project, name, file_hint, reload) {
             Ok(()) => true,
             Err((title, body)) => {
@@ -1595,15 +2594,21 @@ impl AspmApp {
     fn on_bridge_clients(&mut self, ids: &[u64]) {
         self.chrome_clients = ids.len();
         self.bridge_status = if ids.is_empty() {
-            ("Chrome: not connected".into(), Color32::GRAY)
+            ("Chrome: not connected".into(), STATUS_GRAY)
         } else {
             (format!("Chrome: connected ({})", ids.len()), OK_GREEN)
         };
         // Runs sent to a Chrome that went away will never report back
-        let lost: Vec<String> = self.pending_runs.iter().filter(|(_, (_, c))| !ids.contains(c)).map(|(k, _)| k.clone()).collect();
+        let lost: Vec<String> = self
+            .pending_runs
+            .iter()
+            .filter(|(_, (_, c))| !ids.contains(c))
+            .map(|(k, _)| k.clone())
+            .collect();
         for id in lost {
             if let Some((label, _)) = self.pending_runs.remove(&id) {
-                self.notifier.log(format!("FAILED: {label}: Chrome disconnected before reporting a result."));
+                self.notifier
+                    .log(format!("FAILED: {label}: Chrome disconnected before reporting a result."));
             }
         }
         self.broadcast_state();
@@ -1616,41 +2621,53 @@ impl AspmApp {
         }
     }
 
-    fn on_bridge_message(&mut self, ctx: &egui::Context, msg: &Value) {
+    fn on_bridge_message(&mut self, msg: &Value) {
         if msg["type"] == "refreshed" {
             let count = msg["count"].as_u64().unwrap_or(0);
             if count > 0 {
                 let script_id = msg["scriptId"].as_str().unwrap_or("");
-                let name = self.projects.iter().find(|p| p.id == script_id).map(|p| util::format_name_from_path(&p.path));
-                let name = name.unwrap_or_else(|| script_id.to_string());
+                let name = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == script_id)
+                    .map(|p| util::format_name_from_path(&p.path))
+                    .unwrap_or_else(|| script_id.to_string());
                 let tabs = if count == 1 { "tab" } else { "tabs" };
                 self.notifier.log(format!("[{name}] Reloaded {count} editor {tabs} in Chrome"));
             }
             return;
         }
         let id = msg["id"].as_str().unwrap_or("");
-        let Some((label, _)) = self.pending_runs.get(id).cloned() else { return };
+        let Some((label, _)) = self.pending_runs.get(id).cloned() else {
+            return;
+        };
         let text = |key: &str| msg[key].as_str().unwrap_or("").to_string();
 
         match msg["type"].as_str() {
             Some("progress") => match msg["stage"].as_str().unwrap_or("") {
                 "needs_attention" => {
-                    let detail = Some(text("message")).filter(|m| !m.is_empty()).unwrap_or("A dialog is waiting in the editor.".into());
-                    self.notifier.log(format!("[{label}] Waiting for your confirmation in Chrome: {detail}"));
-                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
+                    let detail = Some(text("message"))
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| "A dialog is waiting in the editor.".into());
+                    self.notifier.log(format!(
+                        "[{label}] Waiting for your confirmation in Chrome: {detail}"
+                    ));
+                    single_instance::request_user_attention();
                     let body = format!(
                         "{label} needs your confirmation in Chrome (e.g. authorizing the script).\n\n{detail}\n\n\
                          The run continues once you confirm there."
                     );
                     if let Some(bridge) = &self.bridge {
-                        bridge.broadcast_to_peers(&json!({"type": "notice", "title": "Confirm in Chrome", "body": body}));
+                        bridge.broadcast_to_peers(
+                            &json!({"type": "notice", "title": "Confirm in Chrome", "body": body}),
+                        );
                     }
                     self.messages.push_back(("Confirm in Chrome".into(), body));
                 }
                 "needs_file" => {
                     let detail = text("message");
                     self.notifier.log(format!("[{label}] {detail}"));
-                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
+                    single_instance::request_user_attention();
                 }
                 stage => {
                     let text = match stage {
@@ -1667,7 +2684,12 @@ impl AspmApp {
                 self.pending_runs.remove(id);
                 for row in msg["logs"].as_array().into_iter().flatten() {
                     let field = |k: &str| row[k].as_str().unwrap_or("").to_string();
-                    self.notifier.log(format!("    {}  {}  {}", field("time"), field("level"), field("message")));
+                    self.notifier.log(format!(
+                        "    {}  {}  {}",
+                        field("time"),
+                        field("level"),
+                        field("message")
+                    ));
                 }
                 let status = text("status");
                 if status == "completed" {
@@ -1683,7 +2705,8 @@ impl AspmApp {
                         other => other,
                     };
                     let detail = text("message");
-                    let detail = if detail.is_empty() { String::new() } else { format!(" - {detail}") };
+                    let detail =
+                        if detail.is_empty() { String::new() } else { format!(" - {detail}") };
                     self.notifier.log(format!("FAILED: {label}: {reason}{detail}"));
                 }
             }
@@ -1691,76 +2714,10 @@ impl AspmApp {
         }
     }
 
-    // ---- small modals -------------------------------------------------------------------------------
-
-    fn delete_confirm_ui(&mut self, ctx: &egui::Context) {
-        let Some(index) = self.delete_confirm else { return };
-        let mut answer = None;
-        Modal::new(Id::unique("delete_confirm")).show(ctx, |ui| {
-            ui.heading("Confirm");
-            ui.label(format!("Delete \"{}\" from the list?", util::format_name_from_path(&self.projects[index].path)));
-            ui.label(RichText::new("The project folder on disk is not touched.").weak().small());
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if colored_button(ui, "Delete", RED, 70.0).clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    answer = Some(false);
-                }
-            });
-        });
-        if let Some(yes) = answer {
-            self.delete_confirm = None;
-            if yes {
-                self.projects.remove(index);
-                // self.checked.remove(index);
-                self.save_projects();
-            }
-        }
-    }
-
-    /// A clasp push prompt shown as a dialog; the answer is sent back by re-running clasp.
-    fn push_prompt_ui(&mut self, ctx: &egui::Context) {
-        let Some((job, prompt)) = &self.push_prompt else { return };
-        let prompt = *prompt;
-        // (primary button, its color, secondary button)
-        let (yes, yes_color, no) = match prompt {
-            clasp::PushPrompt::ManifestOverwrite => ("Push & Overwrite", ORANGE, "Skip Push"),
-            clasp::PushPrompt::Login => ("Login", BLUE, "Cancel"),
-            clasp::PushPrompt::EnableApi => ("Retry Push", ORANGE, "Cancel"),
-        };
-        let mut answer = None;
-        let response = Modal::new(Id::unique("push_prompt")).show(ctx, |ui| {
-            ui.set_max_width(440.0);
-            ui.heading(prompt.title());
-            ui.label(RichText::new(&job.name).strong());
-            ui.add_space(4.0);
-            ui.label(prompt.question());
-            if prompt == clasp::PushPrompt::EnableApi {
-                if ui.link(clasp::APPS_SCRIPT_SETTINGS_URL).clicked() {
-                    open_url(clasp::APPS_SCRIPT_SETTINGS_URL);
-                }
-            }
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(colored(yes, yes_color).min_size(Vec2::new(90.0, 24.0))).clicked() {
-                    answer = Some(true);
-                }
-                if ui.add(egui::Button::new(no).min_size(Vec2::new(70.0, 24.0))).clicked() {
-                    answer = Some(false);
-                }
-            });
-        });
-        if response.should_close() && answer.is_none() {
-            answer = Some(false);
-        }
-        let Some(yes) = answer else { return };
-        self.resolve_push_prompt(yes);
-    }
-
     fn resolve_push_prompt(&mut self, yes: bool) {
-        let Some((job, prompt)) = self.push_prompt.take() else { return };
+        let Some((job, prompt)) = self.push_prompt.take() else {
+            return;
+        };
         if let Some(bridge) = &self.bridge {
             bridge.broadcast_to_peers(&json!({"type": "push_prompt_cleared"}));
         }
@@ -1785,55 +2742,74 @@ impl AspmApp {
             }
         }
     }
-
-    fn message_ui(&mut self, ctx: &egui::Context) {
-        let Some((title, body)) = self.messages.front() else { return };
-        let mut ok = false;
-        let response = Modal::new(Id::unique("message")).show(ctx, |ui| {
-            ui.set_max_width(440.0);
-            ui.heading(title.as_str());
-            ui.add_space(4.0);
-            ui.label(body.as_str());
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ok = ui.add(egui::Button::new("OK").min_size(Vec2::new(70.0, 24.0))).clicked();
-            });
-        });
-        if ok || response.should_close() {
-            self.messages.pop_front();
-        }
-    }
 }
 
-impl eframe::App for AspmApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.drain_events(&ctx);
-        if (self.settings.auto_archive_enabled || self.settings.auto_delete_archived_enabled)
-            && self.last_archive_check.elapsed() >= ARCHIVE_CHECK_INTERVAL
-        {
-            self.purge_expired_archived();
-            self.schedule_auto_archive_check();
-        }
+// ---- UI helpers -------------------------------------------------------------------------------
 
-        egui::Panel::bottom("log").resizable(true).default_size(190.0).min_size(80.0).show(ui, |ui| self.log_view(ui));
-        egui::Panel::bottom("controls").show(ui, |ui| self.controls(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.project_list(ui));
-
-        self.project_dialog_ui(&ctx);
-        self.settings_dialog_ui(&ctx);
-        self.run_dialog_ui(&ctx);
-        self.delete_confirm_ui(&ctx);
-        self.push_prompt_ui(&ctx);
-        self.message_ui(&ctx); // last, so messages sit on top of other dialogs
-    }
+fn on_click(context: &ViewContext<AspmApp>, make: impl Fn() -> Msg + 'static) -> Callback<()> {
+    context.callback(move |()| make())
 }
 
-// ---- helpers -----------------------------------------------------------------------------------------
+fn colored_btn(
+    bg: Color,
+    hover: Color,
+    pressed: Color,
+    min_width: Option<f64>,
+    enabled: bool,
+    on_click: Callback<()>,
+) -> Button {
+    let overrides = ResourceOverrides::new()
+        .set("ButtonBackground", bg)
+        .set("ButtonBackgroundPointerOver", hover)
+        .set("ButtonBackgroundPressed", pressed)
+        .set("ButtonForeground", WHITE)
+        .set("ButtonForegroundPointerOver", WHITE)
+        .set("ButtonForegroundPressed", WHITE)
+        .set("ButtonBorderBrush", bg)
+        .set("ButtonBorderBrushPointerOver", hover)
+        .set("ButtonBorderBrushPressed", pressed)
+        .set("ButtonPadding", Thickness::xy(8.0, 4.0));
+    let mut btn = Button::new()
+        .resource_overrides(overrides)
+        .is_enabled(enabled)
+        .on_click(on_click);
+    if let Some(w) = min_width {
+        btn = btn.min_width(w);
+    }
+    btn
+}
+
+fn compact_btn(min_width: Option<f64>, enabled: bool, on_click: Callback<()>) -> Button {
+    let overrides = ResourceOverrides::new().set("ButtonPadding", Thickness::xy(8.0, 4.0));
+    let mut btn = Button::new()
+        .resource_overrides(overrides)
+        .is_enabled(enabled)
+        .on_click(on_click);
+    if let Some(w) = min_width {
+        btn = btn.min_width(w);
+    }
+    btn
+}
+
+fn filtered_run_functions(d: &RunDialog) -> Vec<(String, String)> {
+    let filter = d.name.trim().to_lowercase();
+    let exact = d.functions.iter().any(|(n, _)| *n == d.name.trim());
+    d.functions
+        .iter()
+        .filter(|(name, _)| exact || filter.is_empty() || name.to_lowercase().contains(&filter))
+        .cloned()
+        .collect()
+}
+
+// ---- domain helpers ---------------------------------------------------------------------------
 
 /// Removes archived (non-pinned) projects that have remained in the archive list strictly longer than `max_days`.
 /// Legacy archived projects lacking `archived_at` are seeded with `now` rather than deleted immediately.
-fn purge_expired_archived_projects(projects: &mut Vec<Project>, now: i64, max_days: u32) -> (Vec<String>, bool) {
+fn purge_expired_archived_projects(
+    projects: &mut Vec<Project>,
+    now: i64,
+    max_days: u32,
+) -> (Vec<String>, bool) {
     if max_days == 0 {
         return (Vec::new(), false);
     }
@@ -1858,14 +2834,6 @@ fn purge_expired_archived_projects(projects: &mut Vec<Project>, now: i64, max_da
         }
     });
     (removed_names, changed)
-}
-
-fn colored(text: &str, fill: Color32) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill)
-}
-
-fn colored_button(ui: &mut egui::Ui, text: &str, fill: Color32, width: f32) -> egui::Response {
-    ui.add(colored(text, fill).min_size(Vec2::new(width, 24.0)))
 }
 
 fn suggested_project_path(title: &str, version: &str) -> String {
@@ -1900,14 +2868,24 @@ fn update_path(d: &mut ProjectDialog) {
 /// Version descriptions as one bullet per sentence.
 fn describe(raw: Option<&String>) -> String {
     let raw = raw.map(String::as_str).unwrap_or("Latest version from Google Apps Script");
-    let sentences: Vec<String> = raw.split('.').map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("• {s}.")).collect();
+    let sentences: Vec<String> = raw
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("• {s}."))
+        .collect();
     if sentences.is_empty() { raw.to_string() } else { sentences.join("\n") }
 }
 
 fn rand_u32() -> u32 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
     h.finish() as u32
 }
 
@@ -1918,8 +2896,7 @@ fn spawn_push(n: Notifier, job: PushJob, force: bool) {
 /// Runs `clasp push`; if clasp hit a prompt it can't ask without a terminal, hands it to the UI.
 fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
     let name = &job.name;
-    n.log(format!("
-> Pushing {name}...{}", if force { " (--force)" } else { "" }));
+    n.log(format!("\n> Pushing {name}...{}", if force { " (--force)" } else { "" }));
     let command = if force { "clasp push --force" } else { "clasp push" };
     let (ok, output) = match clasp::run(command, Some(&job.path)) {
         Ok(out) => {
@@ -1930,8 +2907,7 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
                     n.log(text);
                 }
             }
-            (out.success, format!("{stdout}
-{stderr}"))
+            (out.success, format!("{stdout}\n{stderr}"))
         }
         Err(e) => {
             n.log(format!("Process Exception: {e}"));
@@ -1940,7 +2916,9 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
         }
     };
     // A prompt can't apply again once its answer was given (--force), so don't loop on it.
-    match clasp::PushPrompt::detect(&output).filter(|p| !(force && *p == clasp::PushPrompt::ManifestOverwrite)) {
+    match clasp::PushPrompt::detect(&output)
+        .filter(|p| !(force && *p == clasp::PushPrompt::ManifestOverwrite))
+    {
         Some(prompt) => {
             n.log(format!("WAITING: {name} needs your answer ({}).", prompt.title()));
             n.send(AppEvent::PushPrompt(job, prompt));
@@ -1984,7 +2962,9 @@ fn clone_projects(projects: &[Project], preserved: &[String], n: &Notifier) {
 
     // Stray .clasp.json files in these places make clasp clone into the wrong folder
     let home = std::env::var("USERPROFILE").unwrap_or_default();
-    for conflict in [format!(r"{home}\.clasp.json"), r"D:\.clasp.json".into(), r"C:\.clasp.json".into()] {
+    for conflict in
+        [format!(r"{home}\.clasp.json"), r"D:\.clasp.json".into(), r"C:\.clasp.json".into()]
+    {
         if Path::new(&conflict).exists() {
             n.log(format!("Removing conflict file: {conflict}"));
             let _ = std::fs::remove_file(&conflict);
@@ -1994,7 +2974,8 @@ fn clone_projects(projects: &[Project], preserved: &[String], n: &Notifier) {
     for project in projects {
         let path = PathBuf::from(project.path.trim_end_matches(['\\', '/']));
         let name = util::format_name_from_path(&project.path);
-        let version_str = if project.version != "latest" { format!(" (v{})", project.version) } else { String::new() };
+        let version_str =
+            if project.version != "latest" { format!(" (v{})", project.version) } else { String::new() };
         n.log(format!("\n> Processing {name}{version_str}..."));
 
         // 1. Make sure the folder exists
@@ -2065,12 +3046,16 @@ mod tests {
         assert!(changed);
         assert_eq!(removed, vec!["Archived Expired"]);
         let remaining: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(remaining, vec!["active-old", "pinned-corrupt", "archived-fresh", "archived-exact", "archived-legacy"]);
+        assert_eq!(
+            remaining,
+            vec!["active-old", "pinned-corrupt", "archived-fresh", "archived-exact", "archived-legacy"]
+        );
         // Legacy archived item was seeded with `now`
         assert_eq!(projects.last().unwrap().archived_at, Some(now));
 
         // 0 disables purging
-        let (removed0, changed0) = purge_expired_archived_projects(&mut projects, now + 100 * day, 0);
+        let (removed0, changed0) =
+            purge_expired_archived_projects(&mut projects, now + 100 * day, 0);
         assert!(removed0.is_empty());
         assert!(!changed0);
     }
@@ -2086,7 +3071,9 @@ mod tests {
         assert_eq!(versions.list[0], "latest");
         println!("{} scripts, versions {:?}", scripts.len(), versions.list);
 
-        let dir = std::env::temp_dir().join(format!("aspm-live-{}", std::process::id())).join("cell-manipulation");
+        let dir = std::env::temp_dir()
+            .join(format!("aspm-live-{}", std::process::id()))
+            .join("cell-manipulation");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         std::fs::create_dir_all(dir.join(".idea")).unwrap();
         for f in ["tsconfig.json", "stale.js", ".idea/workspace.xml"] {
@@ -2094,7 +3081,7 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::channel();
-        let n = Notifier { tx, ctx: egui::Context::default() };
+        let n = Notifier { tx };
         let project = Project {
             id: id.into(),
             path: dir.to_string_lossy().into_owned(),
@@ -2106,16 +3093,25 @@ mod tests {
         };
         clone_projects(&[project], &config::DEFAULT_PRESERVED.map(String::from), &n);
 
-        let log: String = rx.try_iter().filter_map(|e| if let AppEvent::Log(l) = e { Some(l) } else { None }).collect();
+        let log: String = rx
+            .try_iter()
+            .filter_map(|e| {
+                if let BgEvent::App(AppEvent::Log(l)) = e { Some(l) } else { None }
+            })
+            .collect();
         print!("{log}");
         assert!(log.contains("SUCCESS: Cell Manipulation updated."), "clone failed");
         assert!(log.contains("Kept: .idea, tsconfig.json"));
         assert!(!dir.join("stale.js").exists());
-        for f in [".clasp.json", "appsscript.json", "Edit.js", "tsconfig.json", ".idea/workspace.xml"] {
+        for f in [".clasp.json", "appsscript.json", "Edit.js", "tsconfig.json", ".idea/workspace.xml"]
+        {
             assert!(dir.join(f).exists(), "{f} missing");
         }
         let functions = util::list_local_functions(&dir);
-        assert!(functions.iter().any(|(n, f)| n == "tambahCustomer" && f == "Edit"), "{functions:?}");
+        assert!(
+            functions.iter().any(|(n, f)| n == "tambahCustomer" && f == "Edit"),
+            "{functions:?}"
+        );
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }

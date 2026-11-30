@@ -8,19 +8,14 @@ mod config;
 mod single_instance;
 mod util;
 
-use eframe::egui;
-
-fn main() -> eframe::Result {
+fn main() {
     if !single_instance::check() {
-        return Ok(());
+        return;
     }
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(single_instance::WINDOW_TITLE)
-        .with_inner_size([920.0, 640.0])
-        .with_min_inner_size([760.0, 460.0]);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon-256.png")) {
-        viewport = viewport.with_icon(icon);
+    if let Err(err) = windows_reactor::App::run_component::<app::AspmApp>(()) {
+        single_instance::show_startup_error(
+            "ASPM failed to start",
+            &format!("Could not start the Windows UI runtime:\n\n{err}"),
+        );
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("ASPM", options, Box::new(|cc| Ok(Box::new(app::AspmApp::new(cc)))))
 }

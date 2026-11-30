@@ -1,7 +1,7 @@
 # ASPM — Apps Script Project Manager
 
 Windows app to clone, push and run Google Apps Script projects with
-[clasp](https://github.com/google/clasp), written in Rust (egui).
+[clasp](https://github.com/google/clasp), written in Rust (WinUI 3 via `windows-reactor`).
 
 - **Clone Ulang**: re-clones the checked projects, keeping the files listed in **Settings**
   (default `.idea`, `.gitignore`, `global.d.ts`, `index.d.ts`, `tsconfig.json`).
