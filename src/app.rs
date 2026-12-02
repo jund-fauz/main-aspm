@@ -60,7 +60,7 @@ pub(crate) enum AppEvent {
     Log(String),
     Message(String, String),
     CloneFinished(String), // project path
-    Pushed { script_id: String },
+    Pushed { script_id: String, then_run: Option<PendingRun> },
     PushPrompt(PushJob, clasp::PushPrompt),
     Fetched { generation: u64, title: String, versions: clasp::Versions },
     Searched { generation: u64, result: Result<Vec<Script>, String> },
@@ -121,12 +121,22 @@ struct RunDialog {
     reload: bool,
 }
 
+/// Function execution queued to run immediately after a `clasp push` succeeds.
+#[derive(Clone)]
+pub(crate) struct PendingRun {
+    project: Project,
+    name: String,
+    file_hint: String,
+    reload: bool,
+}
+
 /// One `clasp push` request, kept so it can be re-run after the user answers a prompt.
 #[derive(Clone)]
 pub(crate) struct PushJob {
     name: String,
     path: PathBuf,
     script_id: String,
+    then_run: Option<PendingRun>,
 }
 
 struct SettingsDialog {
@@ -683,7 +693,22 @@ impl AspmApp {
                 }
                 self.broadcast_state();
             }
-            AppEvent::Pushed { script_id } => self.refresh_editor_tabs(&script_id),
+            AppEvent::Pushed { script_id, then_run } => {
+                if let Some(run) = then_run {
+                    if let Err((_, body)) =
+                        self.dispatch_run(&run.project, &run.name, &run.file_hint, run.reload)
+                    {
+                        let label = format!(
+                            "{} > {}()",
+                            util::format_name_from_path(&run.project.path),
+                            run.name
+                        );
+                        self.notifier.log(format!("FAILED: {label}: {body}"));
+                    }
+                } else {
+                    self.refresh_editor_tabs(&script_id);
+                }
+            }
             AppEvent::PushPrompt(job, prompt) => {
                 self.push_prompt = Some((job, prompt));
                 if let (Some(bridge), Some(payload)) = (&self.bridge, self.push_prompt_payload()) {
@@ -869,7 +894,12 @@ impl AspmApp {
                 }
                 self.touch_project(i);
                 let name = util::format_name_from_path(&path.to_string_lossy());
-                let job = PushJob { name, path, script_id: self.projects[i].id.clone() };
+                let job = PushJob {
+                    name,
+                    path,
+                    script_id: self.projects[i].id.clone(),
+                    then_run: None,
+                };
                 spawn_push(self.notifier.clone(), job, false);
                 reply(self, true, None);
             }
@@ -936,8 +966,36 @@ impl AspmApp {
                     return;
                 }
                 let file_hint = msg["fileHint"].as_str().unwrap_or("");
-                let reload = msg["reload"].as_bool().unwrap_or(true);
+                let push_first = msg["pushFirst"].as_bool().unwrap_or(false);
+                let reload = push_first || msg["reload"].as_bool().unwrap_or(true);
                 let project = self.projects[i].clone();
+                if push_first {
+                    let path = PathBuf::from(&project.path);
+                    if !path.join(".clasp.json").is_file() {
+                        reply(self, false, Some("No .clasp.json found. Run 'Clone Ulang' first."));
+                        return;
+                    }
+                    if self.bridge.as_ref().and_then(|b| b.pick(&project.id)).is_none() {
+                        reply(self, false, Some(NO_CHROME_ERROR));
+                        return;
+                    }
+                    self.touch_project(i);
+                    let name = util::format_name_from_path(&path.to_string_lossy());
+                    let job = PushJob {
+                        name,
+                        path,
+                        script_id: project.id.clone(),
+                        then_run: Some(PendingRun {
+                            project,
+                            name: fn_name.to_string(),
+                            file_hint: file_hint.to_string(),
+                            reload,
+                        }),
+                    };
+                    spawn_push(self.notifier.clone(), job, false);
+                    reply(self, true, None);
+                    return;
+                }
                 match self.dispatch_run(&project, fn_name, file_hint, reload) {
                     Ok(()) => {
                         self.touch_project(i);
@@ -2376,7 +2434,12 @@ impl AspmApp {
         }
         self.touch_project(index);
         let name = util::format_name_from_path(&path.to_string_lossy());
-        let job = PushJob { name, path, script_id: self.projects[index].id.clone() };
+        let job = PushJob {
+            name,
+            path,
+            script_id: self.projects[index].id.clone(),
+            then_run: None,
+        };
         spawn_push(self.notifier.clone(), job, false);
     }
 
@@ -2698,13 +2761,7 @@ impl AspmApp {
         reload: bool,
     ) -> Result<(), (&'static str, String)> {
         let Some(target) = self.bridge.as_ref().and_then(|b| b.pick(&project.id)) else {
-            return Err((
-                "Chrome Not Connected",
-                "No Chrome with the ASPM Bridge extension is connected.\n\n\
-                 Load the chrome-extension folder in chrome://extensions (Developer mode > Load unpacked) \
-                 and keep Chrome open."
-                    .into(),
-            ));
+            return Err(("Chrome Not Connected", NO_CHROME_ERROR.into()));
         };
         let request_id = format!("{:08x}", rand_u32());
         let label = format!("{} > {name}()", util::format_name_from_path(&project.path));
@@ -2897,6 +2954,9 @@ impl AspmApp {
 // ---- UI helpers -------------------------------------------------------------------------------
 
 const MISSING_FOLDER_ERROR: &str = "Project folder not found. Run 'Clone Ulang' first.";
+const NO_CHROME_ERROR: &str = "No Chrome with the ASPM Bridge extension is connected.\n\n\
+    Load the chrome-extension folder in chrome://extensions (Developer mode > Load unpacked) \
+    and keep Chrome open.";
 
 fn is_preserved(preserved: &[String], path: &str) -> bool {
     let target = clean::normalize_entry(path);
@@ -3127,7 +3187,7 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
         }
         None if ok => {
             n.log(format!("SUCCESS: {name} pushed."));
-            n.send(AppEvent::Pushed { script_id: job.script_id });
+            n.send(AppEvent::Pushed { script_id: job.script_id, then_run: job.then_run });
         }
         None => n.log(format!("FAILED: {name} push failed. Check log above.")),
     }

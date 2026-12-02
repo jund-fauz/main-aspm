@@ -1,6 +1,6 @@
 [package]
 name = "aspm"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 description = "Apps Script Project Manager: clone, push and run Google Apps Script projects"
 
