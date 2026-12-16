@@ -8,7 +8,7 @@
   <Identity Name="{IDENTITY_NAME}" Publisher="{PUBLISHER}" Version="{VERSION}" ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Apps Script Project Manager</DisplayName>
+    <DisplayName>ASPM</DisplayName>
     <PublisherDisplayName>{PUBLISHER_DISPLAY_NAME}</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <Description>Clone, push and run Google Apps Script projects with clasp and Chrome.</Description>
