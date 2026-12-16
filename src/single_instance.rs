@@ -11,7 +11,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-pub const WINDOW_TITLE: &str = "Apex Clasp Automator Pro";
+pub const WINDOW_TITLE: &str = "ASPM";
+/// Title used by the Python version and by releases up to 2.2.0.
+const LEGACY_WINDOW_TITLE: &str = "Apex Clasp Automator Pro";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -25,8 +27,10 @@ pub fn check() -> bool {
         let handle = CreateMutexW(null(), 0, name.as_ptr());
         !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
     };
-    // Also catches the older Python version, which uses the same window title.
-    let window = find_other_window();
+    // The Python version has no mutex, so look for its title too. Don't match "ASPM" on its own:
+    // an unrelated window (e.g. a folder named ASPM) would stop the app from starting.
+    let legacy = find_other_window(LEGACY_WINDOW_TITLE);
+    let window = if already_running { find_other_window(WINDOW_TITLE).or(legacy) } else { legacy };
     if !already_running && window.is_none() {
         return true;
     }
@@ -51,8 +55,8 @@ pub fn check() -> bool {
     false
 }
 
-/// A top-level window with our title that belongs to another process.
-fn find_other_window() -> Option<HWND> {
+/// A visible top-level window with this exact title that belongs to another process.
+fn find_other_window(title: &str) -> Option<HWND> {
     struct Search {
         own_pid: u32,
         title: Vec<u16>,
@@ -77,7 +81,7 @@ fn find_other_window() -> Option<HWND> {
 
     let mut search = Search {
         own_pid: unsafe { GetCurrentProcessId() },
-        title: WINDOW_TITLE.encode_utf16().collect(),
+        title: title.encode_utf16().collect(),
         found: std::ptr::null_mut(),
     };
     unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
