@@ -5,7 +5,7 @@ use crate::config::{
     self, DEFAULT_ARCHIVE_DELETE_DAYS, DEFAULT_AUTO_ARCHIVE_DAYS, DEFAULT_PRESERVED, Project,
     Settings,
 };
-use crate::util::{self, DEFAULT_DIR, Script};
+use crate::util::{self, Script};
 use crate::{clasp, claspignore, clean, single_instance};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -155,6 +155,7 @@ enum ActiveModal {
     Message,
     PushPrompt,
     DeleteConfirm,
+    CloneConflict,
     SearchMatch,
     Project,
     Settings,
@@ -216,6 +217,7 @@ pub(crate) enum Msg {
 
     // Small modals
     DeleteConfirmClosed(ContentDialogResult),
+    CloneConflictClosed(ContentDialogResult),
     PushPromptClosed(ContentDialogResult),
     PushPromptOpenUrl,
     MessageClosed,
@@ -242,6 +244,7 @@ pub(crate) struct AspmApp {
     settings_dialog: Option<SettingsDialog>,
     run_dialog: Option<RunDialog>,
     delete_confirm: Option<usize>,
+    clone_conflicts: VecDeque<CloneConflict>, // clones waiting for an answer about stray files
     push_prompt: Option<(PushJob, clasp::PushPrompt)>,
     messages: VecDeque<(String, String)>,
 }
@@ -294,6 +297,7 @@ impl Component for AspmApp {
             settings_dialog: None,
             run_dialog: None,
             delete_confirm: None,
+            clone_conflicts: VecDeque::new(),
             push_prompt: None,
             messages: VecDeque::new(),
         };
@@ -565,6 +569,11 @@ impl Component for AspmApp {
                     }
                 }
             }
+            Msg::CloneConflictClosed(result) => {
+                if let Some(conflict) = self.clone_conflicts.pop_front() {
+                    self.resolve_clone_conflict(conflict, result);
+                }
+            }
             Msg::PushPromptClosed(result) => {
                 self.resolve_push_prompt(result == ContentDialogResult::Primary);
             }
@@ -613,6 +622,7 @@ impl Component for AspmApp {
                 self.message_dialog_view(context, active_modal == ActiveModal::Message),
                 self.push_prompt_dialog_view(context, active_modal == ActiveModal::PushPrompt),
                 self.delete_confirm_dialog_view(context, active_modal == ActiveModal::DeleteConfirm),
+                self.clone_conflict_dialog_view(context, active_modal == ActiveModal::CloneConflict),
                 self.search_match_dialog_view(context, active_modal == ActiveModal::SearchMatch),
                 self.project_dialog_view(context, active_modal == ActiveModal::Project),
                 self.settings_dialog_view(context, active_modal == ActiveModal::Settings),
@@ -662,6 +672,8 @@ impl AspmApp {
             ActiveModal::PushPrompt
         } else if self.delete_confirm.is_some() {
             ActiveModal::DeleteConfirm
+        } else if !self.clone_conflicts.is_empty() {
+            ActiveModal::CloneConflict
         } else if self.project_dialog.as_ref().is_some_and(|d| !d.matches.is_empty()) {
             ActiveModal::SearchMatch
         } else if self.project_dialog.is_some() {
@@ -782,7 +794,7 @@ impl AspmApp {
             "cloning": self.cloning.iter().collect::<Vec<_>>(),
             "chromeCount": self.chrome_clients,
             "bridgeStatus": self.bridge_status.0,
-            "defaultDir": DEFAULT_DIR,
+            "defaultDir": util::default_dir().to_string_lossy(),
             "defaultPreserved": DEFAULT_PRESERVED,
             "defaultAutoArchiveDays": DEFAULT_AUTO_ARCHIVE_DAYS,
             "defaultArchiveDeleteDays": DEFAULT_ARCHIVE_DELETE_DAYS,
@@ -2346,6 +2358,37 @@ impl AspmApp {
             )))
     }
 
+    fn clone_conflict_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(conflict) = self.clone_conflicts.front() else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        let name = util::format_name_from_path(&conflict.project.path);
+        let files: Vec<String> = conflict.files.iter().map(|f| f.display().to_string()).collect();
+        ContentDialog::new()
+            .is_open(open)
+            .title("Conflicting .clasp.json")
+            .primary_button_text("Delete & Clone")
+            .secondary_button_text("Keep & Clone")
+            .close_button_text("Cancel")
+            .on_closed(context.callback(Msg::CloneConflictClosed))
+            .content(StackPanel::new().spacing(8.0).min_width(400.0).children((
+                TextBlock::new()
+                    .text(format!(
+                        "These files are outside \"{name}\" and can make clasp clone into the wrong folder:"
+                    ))
+                    .text_wrapping(TextWrapping::Wrap),
+                TextBlock::new()
+                    .text(files.join("\n"))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true),
+                TextBlock::new()
+                    .text("Deleting them is permanent. Keep them if another project uses them.")
+                    .text_wrapping(TextWrapping::Wrap)
+                    .font_size(12.0)
+                    .foreground(self.muted_color()),
+            )))
+    }
+
     fn push_prompt_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
         let Some((job, prompt)) = &self.push_prompt else {
             return ContentDialog::new().is_open(false).into();
@@ -2414,9 +2457,40 @@ impl AspmApp {
             return;
         }
         self.touch_project(index);
+        let files = stray_clasp_files(&stray_clasp_locations(), Path::new(&project.path));
+        if files.is_empty() {
+            self.spawn_clone(project, Vec::new());
+        } else {
+            let name = util::format_name_from_path(&project.path);
+            self.notifier.log(format!("WAITING: clone of {name} needs your answer in the ASPM window."));
+            self.clone_conflicts.push_back(CloneConflict { project, files });
+        }
+    }
+
+    fn resolve_clone_conflict(&mut self, conflict: CloneConflict, result: ContentDialogResult) {
+        let CloneConflict { project, files } = conflict;
+        match result {
+            ContentDialogResult::Primary => self.spawn_clone(project, files),
+            ContentDialogResult::Secondary => self.spawn_clone(project, Vec::new()),
+            _ => {
+                let name = util::format_name_from_path(&project.path);
+                self.notifier.log(format!("Clone of {name} cancelled."));
+                self.notifier.send(AppEvent::CloneFinished(project.path));
+            }
+        }
+    }
+
+    /// Deletes `remove_first` (files the user agreed to delete), then clones the project.
+    fn spawn_clone(&self, project: Project, remove_first: Vec<PathBuf>) {
         let preserved = self.settings.preserved.clone();
         let n = self.notifier.clone();
         thread::spawn(move || {
+            for file in &remove_first {
+                match std::fs::remove_file(file) {
+                    Ok(()) => n.log(format!("Deleted {}", file.display())),
+                    Err(e) => n.log(format!("Could not delete {}: {e}", file.display())),
+                }
+            }
             clone_projects(std::slice::from_ref(&project), &preserved, &n);
             n.send(AppEvent::CloneFinished(project.path.clone()));
         });
@@ -2615,7 +2689,7 @@ impl AspmApp {
         }
         self.projects.push(Project {
             id: script.id.clone(),
-            path: Path::new(DEFAULT_DIR)
+            path: util::default_dir()
                 .join(util::to_kebab_case(&script.name))
                 .to_string_lossy()
                 .into_owned(),
@@ -3106,7 +3180,7 @@ fn suggested_project_path(title: &str, version: &str) -> String {
     if !version.is_empty() && version != "latest" {
         folder.push_str(&format!("-v{version}"));
     }
-    Path::new(DEFAULT_DIR).join(folder).to_string_lossy().into_owned()
+    util::default_dir().join(folder).to_string_lossy().into_owned()
 }
 
 fn log_tail(text: &str, max_bytes: usize) -> &str {
@@ -3219,19 +3293,32 @@ fn run_logged(n: &Notifier, command: &str, cwd: Option<&Path>) -> bool {
     }
 }
 
+/// A clone on hold until the user decides what to do with stray .clasp.json files.
+struct CloneConflict {
+    project: Project,
+    files: Vec<PathBuf>,
+}
+
+/// Places where a stray .clasp.json makes clasp clone into the wrong folder.
+fn stray_clasp_locations() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from(r"D:\"), PathBuf::from(r"C:\")];
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        dirs.insert(0, PathBuf::from(home));
+    }
+    dirs
+}
+
+/// Existing .clasp.json files in `dirs`, except the project's own.
+fn stray_clasp_files(dirs: &[PathBuf], project: &Path) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter(|dir| dir.as_path() != project)
+        .map(|dir| dir.join(".clasp.json"))
+        .filter(|file| file.is_file())
+        .collect()
+}
+
 fn clone_projects(projects: &[Project], preserved: &[String], n: &Notifier) {
     n.log("=== Starting Automation ===");
-
-    // Stray .clasp.json files in these places make clasp clone into the wrong folder
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    for conflict in
-        [format!(r"{home}\.clasp.json"), r"D:\.clasp.json".into(), r"C:\.clasp.json".into()]
-    {
-        if Path::new(&conflict).exists() {
-            n.log(format!("Removing conflict file: {conflict}"));
-            let _ = std::fs::remove_file(&conflict);
-        }
-    }
 
     for project in projects {
         let path = PathBuf::from(project.path.trim_end_matches(['\\', '/']));
@@ -3281,6 +3368,23 @@ fn clone_projects(projects: &[Project], preserved: &[String], n: &Notifier) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stray_clasp_files_reports_without_deleting() {
+        let root = std::env::temp_dir().join(format!("aspm-stray-{}", std::process::id()));
+        let (with, without) = (root.join("with"), root.join("without"));
+        std::fs::create_dir_all(&with).unwrap();
+        std::fs::create_dir_all(&without).unwrap();
+        let stray = with.join(".clasp.json");
+        std::fs::write(&stray, "{}").unwrap();
+
+        let dirs = [with.clone(), without.clone()];
+        assert_eq!(stray_clasp_files(&dirs, &without.join("project")), vec![stray.clone()]);
+        assert!(stray_clasp_files(&dirs, &with).is_empty()); // the project's own file
+        assert!(stray.is_file());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn purge_expired_archived_respects_duration_pins_and_legacy_seed() {

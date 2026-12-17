@@ -5,7 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-pub const DEFAULT_DIR: &str = r"D:\PROGRAM\@App-Script";
+/// Folder suggested for new projects: `Documents\Apps Script` in the user's profile.
+pub fn default_dir() -> PathBuf {
+    default_dir_in(std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default())
+}
+
+fn default_dir_in(home: PathBuf) -> PathBuf {
+    home.join("Documents").join("Apps Script")
+}
 
 /// "Spreadsheet's Cell Manipulation" -> "spreadsheets-cell-manipulation"
 pub fn to_kebab_case(text: &str) -> String {
@@ -272,6 +279,14 @@ pub fn format_inactive_age(last_touched: Option<i64>, now: i64) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_dir_is_inside_the_user_profile() {
+        assert_eq!(
+            default_dir_in(PathBuf::from(r"C:\Users\me")),
+            PathBuf::from(r"C:\Users\me\Documents\Apps Script")
+        );
+    }
 
     #[test]
     fn kebab() {
