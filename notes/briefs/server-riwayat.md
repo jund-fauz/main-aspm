@@ -2,7 +2,8 @@
 
 Status: belum dimulai. Keputusan: [0001](../decisions/0001-server-riwayat-satu-pintu.md),
 [0002](../decisions/0002-author-edit-di-editor-google.md), [0003](../decisions/0003-blame-di-webstorm.md),
-[0004](../decisions/0004-run-lewat-server-ditunda.md), [0005](../decisions/0005-stack-dan-letak-server.md).
+[0004](../decisions/0004-run-lewat-server-ditunda.md), [0005](../decisions/0005-stack-dan-letak-server.md),
+[0006](../decisions/0006-monorepo-aspm.md).
 
 ## Tujuan
 
@@ -40,12 +41,11 @@ kode utama tetap di Apps Script.
 - Status *In production* untuk app OAuth External dengan scope Apps Script: refresh token tidak
   kedaluwarsa, dan layar peringatan cukup sekali.
 - Ukuran balasan `projects.getContent` untuk project terbesar vs batas CPU 10 ms.
-- Adapter Elysia di Workers kalau stack-nya Elysia ([0005](../decisions/0005-stack-dan-letak-server.md)).
 - Handshake versi: fitur baru wajib masuk `compat.rs` / `AspmCompat` (lihat `compatibility.md`).
 
 ## Urutan kerja (usulan)
 
-1. Putuskan [0005](../decisions/0005-stack-dan-letak-server.md).
+1. Jalankan monorepo ([0006](../decisions/0006-monorepo-aspm.md)), lalu buat `aspm-server/` (Hono, ikut `seamlink-relay`).
 2. Worker: login, cek remote + commit tanpa author, ambil riwayat dan blob. Tes di workerd.
 3. Plugin: login, blame gutter + teks ujung baris, pilih author.
 4. Push lewat server di plugin, lalu di app ASPM. Matikan `clasp push` langsung.
