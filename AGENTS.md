@@ -93,17 +93,35 @@ pengguna yang sudah ada.
 
 ## Packaging (MSIX untuk Microsoft Store)
 
+### Versi private dan versi publik
+
+App punya dua versi:
+
+- **Private**: `version` di `Cargo.toml`. Naik di **setiap** perubahan (SemVer), dipakai build
+  lokal/test, log, dan handshake dengan plugin/ekstensi.
+- **Publik**: file `PUBLIC_VERSION`. Ini versi yang tampil di Microsoft Store, jadi tidak boleh
+  lompat. Isinya **versi untuk upload Store berikutnya**. Setelah user bilang versi itu sudah di-upload, catat di
+  tabel "Rilis publik" di `notes/compatibility.md`, dan naikkan `PUBLIC_VERSION` satu langkah
+  (SemVer, dibanding rilis publik sebelumnya) di perubahan berikutnya.
+
+Build Store membawa versi publiknya (`ASPM_PUBLIC_VERSION` saat compile → `appPublicVersion`),
+jadi peringatan versi di plugin/ekstensi menyebut angka yang memang ada di Store.
+
+### Build
+
 **WAJIB build MSIX setiap kali versi app di-bump** (setelah commit, sebelum lapor selesai):
-`package.ps1` lalu `package.ps1 -Sign -SkipBuild`, sehingga `dist\` berisi
-`ASPM_<versi>_x64.msix` (Store) **dan** `ASPM_<versi>_x64_test.msix` (uji lokal). `cargo build`
-/ `cargo test` saja tidak cukup: tanpa MSIX, user tidak bisa memasang versi baru. Sebutkan path
-kedua file itu di laporan. (`dist\` tidak di-commit.)
+`package.ps1` lalu `package.ps1 -Sign`. Hasilnya di `dist\`:
+`ASPM_<publik>_x64.msix` (Store) **dan** `ASPM_<private>_x64_test.msix` (uji lokal). Keduanya
+di-compile terpisah (exe Store berisi versi publik), jadi **jangan pakai `-SkipBuild`** untuk yang
+kedua (script menolak kalau exe dibuat untuk jenis lain). `cargo build` / `cargo test` saja tidak
+cukup: tanpa MSIX, user tidak bisa memasang versi baru. Sebutkan path kedua file itu di laporan.
+(`dist\` tidak di-commit.)
 
 ```
-# Upload ke Store (unsigned; Store yang menandatangani) -> dist\ASPM_<version>_x64.msix
+# Upload ke Store (unsigned; Store yang menandatangani; versi publik) -> dist\ASPM_<publik>_x64.msix
 .\packaging\package.ps1
 
-# Test install lokal (self-signed) -> dist\ASPM_<version>_x64_test.msix
+# Test install lokal (self-signed; versi private) -> dist\ASPM_<private>_x64_test.msix
 .\packaging\package.ps1 -Sign
 #   pertama kali saja, PowerShell sebagai Administrator:
 #   Import-Certificate -FilePath dist\ASPMTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
@@ -123,7 +141,7 @@ dengan `packaging\make-icons.ps1`.
 
 - **Jangan sentuh `target/`, `dist/`, `.tools/`, dan `__pycache__/`** — hasil build
   dan tooling yang diunduh.
-- Saat menambah/mengubah fitur, **bump version di `Cargo.toml`** dan update
+- Saat menambah/mengubah fitur, **bump version (private) di `Cargo.toml`** dan update
   `CHANGELOG.md` (jika ada).
 - Fitur yang menambah/mengubah file yang dipertahankan saat Pull harus
   tetap konsisten dengan daftar default di **Settings**.

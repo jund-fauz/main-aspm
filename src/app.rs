@@ -1148,8 +1148,10 @@ impl AspmApp {
             "defaultAutoArchiveDays": DEFAULT_AUTO_ARCHIVE_DAYS,
             "defaultArchiveDeleteDays": DEFAULT_ARCHIVE_DELETE_DAYS,
             "appVersion": compat::APP_VERSION,
+            "appPublicVersion": compat::APP_PUBLIC_VERSION,
             "features": compat::APP_FEATURES,
             "minPluginVersion": compat::MIN_PLUGIN_VERSION,
+            "minPluginPublicVersion": compat::MIN_PLUGIN_PUBLIC_VERSION,
         })
     }
 
@@ -1181,11 +1183,11 @@ impl AspmApp {
     }
 
     fn on_peer_connected(&mut self, peer_id: u64) {
-        let version = self.bridge.as_ref().and_then(|b| b.peer_version(peer_id));
-        if let Some(warning) = compat::plugin_warning(version.as_deref()) {
+        let version = self.bridge.as_ref().map(|b| b.peer_version(peer_id)).unwrap_or_default();
+        if let Some(warning) = compat::plugin_warning(&version) {
             // Plugins too old to read minPluginVersion still show "notice" as a balloon
             self.send_peer(peer_id, &json!({"type": "notice", "title": "Update the ASPM plugin", "body": warning}));
-            self.warn_version_once(format!("plugin:{}", version.unwrap_or_default()), "Update the WebStorm Plugin", warning);
+            self.warn_version_once(format!("plugin:{}", version.build.unwrap_or_default()), "Update the WebStorm Plugin", warning);
         }
         self.send_peer(peer_id, &self.state_payload());
         let tail = log_tail(&self.log, 65_536);
@@ -3969,22 +3971,23 @@ impl AspmApp {
     fn update_bridge_status(&mut self) {
         let versions = self.bridge.as_ref().map(|b| b.client_versions()).unwrap_or_default();
         // A version only counts once the extension's "hello" has arrived
-        let outdated: Vec<String> = versions
-            .iter()
-            .filter_map(|(_, v)| v.as_deref())
-            .filter(|v| compat::is_older(Some(v), compat::MIN_EXTENSION_VERSION))
-            .map(String::from)
+        let count = versions.len();
+        let outdated: Vec<compat::ClientVersion> = versions
+            .into_iter()
+            .map(|(_, v)| v)
+            .filter(|v| v.build.is_some() && v.is_older(compat::MIN_EXTENSION_VERSION))
             .collect();
-        self.bridge_status = if versions.is_empty() {
+        self.bridge_status = if count == 0 {
             ("Chrome: not connected".into(), STATUS_GRAY)
         } else if !outdated.is_empty() {
-            (format!("Chrome: connected ({}) - update the ASPM Bridge extension", versions.len()), ORANGE)
+            (format!("Chrome: connected ({count}) - update the ASPM Bridge extension"), ORANGE)
         } else {
-            (format!("Chrome: connected ({})", versions.len()), OK_GREEN)
+            (format!("Chrome: connected ({count})"), OK_GREEN)
         };
         for v in outdated {
-            if let Some(warning) = compat::extension_warning(Some(&v)) {
-                self.warn_version_once(format!("extension:{v}"), "Update the Chrome Extension", warning);
+            if let Some(warning) = compat::extension_warning(&v) {
+                let key = format!("extension:{}", v.build.as_deref().unwrap_or_default());
+                self.warn_version_once(key, "Update the Chrome Extension", warning);
             }
         }
     }
@@ -4021,7 +4024,7 @@ impl AspmApp {
         if msg["type"] == "hello" {
             // Extensions before 1.1 send no version at all
             if msg["version"].as_str().is_none() {
-                if let Some(warning) = compat::extension_warning(None) {
+                if let Some(warning) = compat::extension_warning(&compat::ClientVersion::default()) {
                     self.warn_version_once("extension:".into(), "Update the Chrome Extension", warning);
                 }
             }
