@@ -137,6 +137,7 @@ dengan `packaging\make-icons.ps1`.
 
 ## Konvensi & Catatan Penting
 
+- **Catatan proyek ada di `notes/`** (format seamlink): baca `notes/README.md` dulu. Keputusan desain di `notes/decisions/NNNN-*.md` (tidak diedit ulang; keputusan baru menggantikan yang lama), jurnal harian di `notes/journal/`, rancangan di `notes/briefs/`. Setiap keputusan yang disepakati dengan pengguna dicatat di sana, bukan hanya di memori agent, supaya sinkron di semua device.
 - **Kompatibilitas versi app ↔ plugin ↔ ekstensi**: baca `notes/compatibility.md` sebelum menambah fitur yang melibatkan plugin WebStorm atau ekstensi Chrome. Fitur baru wajib memperingatkan user kalau sisi lain perlu di-update (`src/compat.rs`).
 
 - **Jangan sentuh `target/`, `dist/`, `.tools/`, dan `__pycache__/`** — hasil build
