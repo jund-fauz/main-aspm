@@ -9,7 +9,9 @@ Windows app to clone, push and run Google Apps Script projects with
   before overwriting local changes (*Stash & Pull* / *Discard & Pull*).
 - **Diff**: local files vs Google, file by file, with git-like actions: **Merge** (3-way, conflicts
   marked with `<<<<<<< LOCAL` / `=======` / `>>>>>>> REMOTE`), **Stash**, **Stash Pop**,
-  **Drop Stash**, **Discard**, plus Pull and Push.
+  **Drop Stash**, **Discard**, plus Pull and Push. While a merge has conflicts: **Use Local** /
+  **Use Google** per file (like `git checkout --ours/--theirs`) and **Abort Merge** (like
+  `git merge --abort`); the WebStorm plugin opens conflicts in the IDE's 3-way merge tool.
 - **Push** refuses to push files with unresolved conflict markers, and asks (*Merge* / *Force Push*)
   when Google has changes made since your last Pull/Push.
 - **Add Project**: by script ID, editor URL, or title (title search covers standalone scripts only).

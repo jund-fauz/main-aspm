@@ -17,11 +17,12 @@ pub const APP_FEATURES: &[&str] = &[
     "stop",        // 2.4.0
     "claspignore", // 2.1.0
     "compat",      // 2.8.0: this handshake
+    "merge_tool",  // 2.9.0: diff payload "merge" (3 sides per conflict), abort_merge, use_local, use_remote
 ];
 
-/// Oldest WebStorm plugin that offers every app feature (Pull, Diff...). Plugins before 1.8.0 don't
-/// send their version at all, so a missing version counts as older than this.
-pub const MIN_PLUGIN_VERSION: &str = "1.8.0";
+/// Oldest WebStorm plugin that offers every app feature (Pull, Diff, the 3-way merge tool...).
+/// Plugins before 1.8.0 don't send their version at all, so a missing version counts as older.
+pub const MIN_PLUGIN_VERSION: &str = "1.9.0";
 
 /// Oldest Chrome extension that understands every message this app sends (run, refresh, stop).
 pub const MIN_EXTENSION_VERSION: &str = "1.2.0";
@@ -57,7 +58,7 @@ pub fn plugin_warning(version: Option<&str>) -> Option<String> {
         let have = version.map_or("older than 1.8.0".to_string(), |v| format!("v{v}"));
         format!(
             "The ASPM WebStorm plugin ({have}) is older than this app needs (v{MIN_PLUGIN_VERSION}). \
-             Update it in WebStorm (Settings > Plugins) to use Pull, Diff, Merge and Stash there."
+             Update it in WebStorm (Settings > Plugins) to use Pull, Diff, Merge, the merge tool and Stash there."
         )
     })
 }
@@ -93,9 +94,9 @@ mod tests {
     fn warnings_only_for_old_clients() {
         assert!(plugin_warning(Some(MIN_PLUGIN_VERSION)).is_none());
         assert!(plugin_warning(None).unwrap().contains("older than 1.8.0"));
-        assert!(plugin_warning(Some("1.7.0")).unwrap().contains("v1.7.0"));
+        assert!(plugin_warning(Some("1.8.0")).unwrap().contains("v1.8.0"));
         assert!(extension_warning(Some("1.3.0")).is_none());
         assert!(extension_warning(Some("1.1.3")).is_some());
-        assert!(!is_older(Some(APP_VERSION), "2.8.0"), "bump the app before shipping the handshake");
+        assert!(!is_older(Some(APP_VERSION), "2.9.0"), "merge_tool needs app 2.9.0");
     }
 }
