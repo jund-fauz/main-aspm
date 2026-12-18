@@ -1,8 +1,8 @@
 [package]
 name = "aspm"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2024"
-description = "Apps Script Project Manager: clone, push and run Google Apps Script projects"
+description = "Apps Script Project Manager: pull, diff, merge, push and run Google Apps Script projects"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

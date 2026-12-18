@@ -16,12 +16,17 @@ clone, push, dan run project Google Apps Script menggunakan
   [ASPM Bridge extension](chrome-extension/README.md) (WebSocket `tungstenite`).
 
 Fitur utama per project:
-- **Clone Ulang** (tombol per baris project) — re-clone project itu, mempertahankan file yang
-  tercantum di **Settings** (default `.idea`, `.gitignore`, `global.d.ts`,
-  `index.d.ts`, `tsconfig.json`).
+- **Pull** (dulu *Clone Ulang*; tombol per baris project) — fetch remote ke folder temp, lalu
+  kosongkan folder project kecuali file di **Settings** (default `.idea`, `.gitignore`,
+  `global.d.ts`, `index.d.ts`, `tsconfig.json`) dan tulis file remote. Kalau ada perubahan lokal
+  sejak sync terakhir, tanya dulu: *Stash & Pull* / *Discard & Pull* / *Cancel*.
+- **Diff** — dialog lokal vs remote (Google) per file, dengan aksi ala git: **Merge** (3-way,
+  marker konflik), **Stash**, **Stash Pop**, **Drop Stash**, **Discard**, plus Pull/Push.
+- **Push** — ditolak kalau masih ada marker konflik; kalau remote berubah sejak sync terakhir,
+  tanya *Merge* / *Force Push* / *Cancel*.
 - **Add Project** — by script ID, editor URL, atau judul (pencarian judul hanya
   untuk standalone scripts).
-- Per project: **Clone Ulang**, **Del**, **Edit**, **Push** (`clasp push`), **Run**, **WebStorm**.
+- Per project: **Pull**, **Diff**, **Del**, **Edit**, **Push** (`clasp push`), **Run**, **Stop**, **WebStorm**.
 
 ## Struktur Source
 
@@ -29,7 +34,10 @@ Fitur utama per project:
 - `src/app.rs` — UI utama (komponen `windows-reactor`) dan state aplikasi.
 - `src/clasp.rs` — wrapper pemanggilan CLI `clasp`.
 - `src/config.rs` — baca/tulis config & settings.
-- `src/clean.rs` — logika Clone Ulang (mempertahankan file settings).
+- `src/clean.rs` — pembersihan folder saat Pull (mempertahankan file settings).
+- `src/sync.rs` — model ala git: base (snapshot remote saat Pull/Push/Merge terakhir, di
+  `%USERPROFILE%\.aspm\sync\`), baca file lokal (`clasp status --json`), fetch remote ke folder
+  temp (`clasp clone ... -P .`), diff (Myers), merge 3-way, stash/discard.
 - `src/bridge.rs` — server WebSocket untuk ASPM Bridge extension.
 - `src/single_instance.rs` — pencegahan instance ganda.
 - `src/util.rs` — util umum.
@@ -100,7 +108,7 @@ dengan `packaging\make-icons.ps1`.
   dan tooling yang diunduh.
 - Saat menambah/mengubah fitur, **bump version di `Cargo.toml`** dan update
   `CHANGELOG.md` (jika ada).
-- Fitur yang menambah/mengubah file yang dipertahankan saat Clone Ulang harus
+- Fitur yang menambah/mengubah file yang dipertahankan saat Pull harus
   tetap konsisten dengan daftar default di **Settings**.
 - `aspm.rc` + `build.rs` + `embed-resource` dipakai untuk embed ikon & metadata
   Windows ke exe — jangan hapus tanpa memahami efeknya ke branding.
