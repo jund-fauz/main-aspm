@@ -43,7 +43,41 @@ pub fn run(command: &str, cwd: Option<&Path>) -> std::io::Result<Output> {
 /// ASPM started, so commands find them without restarting the app.
 static FRESH_PATH: Mutex<Option<String>> = Mutex::new(None);
 
-pub const NODE_DOWNLOAD_URL: &str = "https://nodejs.org/en/download";
+/// A JavaScript runtime clasp can be installed with. Node.js is what clasp supports
+/// officially; Bun runs it too (its shim falls back to Bun when Node.js is absent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Node,
+    Bun,
+}
+
+impl Runtime {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Node => "Node.js",
+            Self::Bun => "Bun",
+        }
+    }
+
+    /// Installs the runtime for the current user with winget (Node.js asks for admin rights).
+    pub fn install_command(self) -> &'static str {
+        match self {
+            Self::Node => {
+                "winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements --disable-interactivity"
+            }
+            Self::Bun => {
+                "winget install -e --id Oven-sh.Bun --accept-source-agreements --accept-package-agreements --disable-interactivity"
+            }
+        }
+    }
+
+    pub fn download_url(self) -> &'static str {
+        match self {
+            Self::Node => "https://nodejs.org/en/download",
+            Self::Bun => "https://bun.com/docs/installation",
+        }
+    }
+}
 const NPM_INSTALL: &str = "npm install -g @google/clasp";
 const BUN_INSTALL: &str = "bun add -g @google/clasp";
 
@@ -51,8 +85,8 @@ const BUN_INSTALL: &str = "bun add -g @google/clasp";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setup {
     Ready,
-    /// No npm (or bun) on PATH, so clasp can't be installed yet
-    NeedNode,
+    /// Neither npm nor bun on PATH, so clasp can't be installed yet
+    NeedRuntime,
     /// clasp is missing; the command that installs it
     NeedClasp(&'static str),
 }
@@ -82,7 +116,7 @@ fn detect_setup() -> Setup {
     } else if found("bun") {
         Setup::NeedClasp(BUN_INSTALL)
     } else {
-        Setup::NeedNode
+        Setup::NeedRuntime
     }
 }
 
