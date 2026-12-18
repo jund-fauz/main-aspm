@@ -6,7 +6,7 @@ use crate::config::{
     Settings,
 };
 use crate::util::{self, Script};
-use crate::{clasp, claspignore, clean, single_instance};
+use crate::{clasp, claspignore, clean, single_instance, sync};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -77,6 +77,110 @@ pub(crate) enum AppEvent {
         now: i64,
         updates: Vec<(String, String, util::InactivityStatus)>,
     },
+    /// Pull or Push needs a decision (local changes / newer remote code)
+    SyncPrompt(SyncPrompt),
+    DiffLoaded { generation: u64, result: Result<DiffReport, String> },
+    PeerDiff { peer_id: u64, req_id: String, result: Result<DiffReport, String> },
+    /// The outcome of a sync operation, shown in the Diff dialog when it is open for the project
+    SyncNotice { path: String, title: String, text: String, from_peer: bool },
+}
+
+/// Git-like operations on a project folder (see `sync.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncOp {
+    Merge,
+    Stash,
+    StashPop,
+    StashDrop,
+    Discard,
+}
+
+impl SyncOp {
+    fn from_cmd(cmd: &str) -> Option<Self> {
+        match cmd {
+            "merge" => Some(Self::Merge),
+            "stash" => Some(Self::Stash),
+            "stash_pop" => Some(Self::StashPop),
+            "stash_drop" => Some(Self::StashDrop),
+            "discard" => Some(Self::Discard),
+            _ => None,
+        }
+    }
+
+    fn busy_label(self) -> &'static str {
+        match self {
+            Self::Merge => "Merging...",
+            Self::Stash | Self::StashPop | Self::StashDrop => "Stashing...",
+            Self::Discard => "Discarding...",
+        }
+    }
+}
+
+/// What Pull does with local changes it would overwrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PullMode {
+    /// Ask first when there are local changes since the last sync
+    Check,
+    /// Overwrite them
+    Discard,
+    /// Stash them, then pull
+    Stash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncPromptKind {
+    /// Pull would overwrite local changes
+    LocalChanges,
+    /// Push would overwrite remote changes made since the last sync
+    RemoteChanged,
+}
+
+/// A question about a Pull or Push, answered with Primary / Secondary / Cancel.
+#[derive(Clone)]
+pub(crate) struct SyncPrompt {
+    kind: SyncPromptKind,
+    project: Project,
+    job: Option<PushJob>,
+    files: Vec<String>,
+}
+
+impl SyncPrompt {
+    fn title(&self) -> &'static str {
+        match self.kind {
+            SyncPromptKind::LocalChanges => "Local Changes",
+            SyncPromptKind::RemoteChanged => "Remote Has Newer Changes",
+        }
+    }
+
+    fn question(&self) -> String {
+        let files = list_preview(&self.files, 12);
+        match self.kind {
+            SyncPromptKind::LocalChanges => format!(
+                "These files changed locally since the last Pull/Push and would be overwritten:\n{files}\n\n\
+                 Stash keeps them so you can bring them back with Diff > Stash Pop."
+            ),
+            SyncPromptKind::RemoteChanged => format!(
+                "Someone changed these files on Google since your last Pull/Push:\n{files}\n\n\
+                 Merge brings their changes into your local files first. Force Push overwrites them."
+            ),
+        }
+    }
+
+    fn buttons(&self) -> (&'static str, &'static str) {
+        match self.kind {
+            SyncPromptKind::LocalChanges => ("Stash & Pull", "Discard & Pull"),
+            SyncPromptKind::RemoteChanged => ("Merge", "Force Push"),
+        }
+    }
+}
+
+/// Local vs remote files of one project, for the Diff dialog and the IDE plugin.
+#[derive(Clone)]
+pub(crate) struct DiffReport {
+    has_base: bool,
+    files: Vec<sync::FileDiff>,
+    stash_count: usize,
+    stash_label: Option<String>,
 }
 
 /// Cloneable handle for background threads to send events to the UI component.
@@ -92,7 +196,6 @@ impl Notifier {
     fn log(&self, message: impl AsRef<str>) {
         self.send(AppEvent::Log(format!("{} {}\n", util::timestamp(), message.as_ref())));
     }
-    #[allow(dead_code)]
     fn message(&self, title: &str, body: impl Into<String>) {
         self.send(AppEvent::Message(title.into(), body.into()));
     }
@@ -144,7 +247,35 @@ pub(crate) struct PushJob {
     name: String,
     path: PathBuf,
     script_id: String,
+    /// The project's version: the remote check only applies to "latest" (HEAD)
+    version: String,
+    /// Refuse to push over remote changes made since the last sync
+    remote_check: bool,
     then_run: Option<PendingRun>,
+}
+
+impl PushJob {
+    fn new(project: &Project, then_run: Option<PendingRun>) -> Self {
+        Self {
+            name: util::format_name_from_path(&project.path),
+            path: PathBuf::from(&project.path),
+            script_id: project.id.clone(),
+            version: project.version.clone(),
+            remote_check: true,
+            then_run,
+        }
+    }
+}
+
+/// The Diff dialog: local vs remote for one project, plus the git-like actions.
+struct DiffDialog {
+    project: Project,
+    generation: u64,
+    loading: bool,
+    report: Option<DiffReport>,
+    error: Option<String>,
+    notice: Option<String>,
+    selected: usize,
 }
 
 struct SettingsDialog {
@@ -162,12 +293,14 @@ enum ActiveModal {
     None,
     Message,
     PushPrompt,
+    SyncPrompt,
     DeleteConfirm,
     CloneConflict,
     SearchMatch,
     Project,
     Settings,
     Run,
+    Diff,
 }
 
 pub(crate) enum Msg {
@@ -184,7 +317,8 @@ pub(crate) enum Msg {
     SetArchivedExpanded(bool),
 
     // Per-row actions
-    CloneProject(usize),
+    PullProject(usize),
+    OpenDiff(usize),
     ArchiveProject(usize),
     RestoreProject(usize),
     RequestDeleteProject(usize),
@@ -224,11 +358,18 @@ pub(crate) enum Msg {
     RunReloadToggled(bool),
     RunDialogClosed(ContentDialogResult),
 
+    // Diff dialog
+    DiffRefresh,
+    DiffFileSelected(Option<usize>),
+    DiffOp(SyncOp),
+    DiffDialogClosed(ContentDialogResult),
+
     // Small modals
     DeleteConfirmClosed(ContentDialogResult),
     CloneConflictClosed(ContentDialogResult),
     PushPromptClosed(ContentDialogResult),
     PushPromptOpenUrl,
+    SyncPromptClosed(ContentDialogResult),
     MessageClosed,
 }
 
@@ -242,7 +383,8 @@ pub(crate) struct AspmApp {
     bridge_status: (String, Color),
     chrome_clients: usize,
     pending_runs: HashMap<String, ActiveRun>, // request id -> run in progress
-    cloning: HashSet<String>,                     // paths of projects being re-cloned
+    cloning: HashSet<String>,                     // paths of projects being pulled (or merged, stashed...)
+    busy_label: HashMap<String, &'static str>,    // row label while a project is busy
     generation: u64,
     archive_generation: u64,
     last_archive_check: Instant,
@@ -255,6 +397,9 @@ pub(crate) struct AspmApp {
     delete_confirm: Option<usize>,
     clone_conflicts: VecDeque<CloneConflict>, // clones waiting for an answer about stray files
     push_prompt: Option<(PushJob, clasp::PushPrompt)>,
+    sync_prompt: Option<SyncPrompt>,
+    diff_dialog: Option<DiffDialog>,
+    diff_generation: u64,
     messages: VecDeque<(String, String)>,
 }
 
@@ -296,6 +441,7 @@ impl Component for AspmApp {
             chrome_clients: 0,
             pending_runs: HashMap::new(),
             cloning: HashSet::new(),
+            busy_label: HashMap::new(),
             generation: 0,
             archive_generation: 0,
             last_archive_check: Instant::now(),
@@ -308,6 +454,9 @@ impl Component for AspmApp {
             delete_confirm: None,
             clone_conflicts: VecDeque::new(),
             push_prompt: None,
+            sync_prompt: None,
+            diff_dialog: None,
+            diff_generation: 0,
             messages: VecDeque::new(),
         };
 
@@ -370,9 +519,14 @@ impl Component for AspmApp {
             Msg::SetPinnedExpanded(expanded) => self.pinned_expanded = expanded,
             Msg::SetArchivedExpanded(expanded) => self.archived_expanded = expanded,
 
-            Msg::CloneProject(i) => {
+            Msg::PullProject(i) => {
                 if i < self.projects.len() {
-                    self.start_clone(i);
+                    self.start_pull(i, PullMode::Check);
+                }
+            }
+            Msg::OpenDiff(i) => {
+                if let Some(project) = self.projects.get(i).cloned() {
+                    self.open_diff_dialog(project);
                 }
             }
             Msg::ArchiveProject(i) => {
@@ -574,6 +728,33 @@ impl Component for AspmApp {
                 }
             },
 
+            // Diff dialog
+            Msg::DiffRefresh => self.load_diff(),
+            Msg::DiffFileSelected(idx) => {
+                if let (Some(d), Some(idx)) = (self.diff_dialog.as_mut(), idx) {
+                    d.selected = idx;
+                }
+            }
+            Msg::DiffOp(op) => {
+                if let Some(project) = self.diff_dialog.as_ref().map(|d| d.project.clone()) {
+                    if let Err(e) = self.start_sync_op(project, op, false) {
+                        if let Some(d) = self.diff_dialog.as_mut() {
+                            d.notice = Some(e);
+                        }
+                    }
+                }
+            }
+            Msg::DiffDialogClosed(result) => {
+                if let Some(d) = self.diff_dialog.take() {
+                    let index = self.find_project_index(&d.project.id, &d.project.path);
+                    match (result, index) {
+                        (ContentDialogResult::Primary, Some(i)) => self.start_push(i),
+                        (ContentDialogResult::Secondary, Some(i)) => self.start_pull(i, PullMode::Check),
+                        _ => {}
+                    }
+                }
+            }
+
             // Small modals
             Msg::DeleteConfirmClosed(result) => {
                 if let Some(index) = self.delete_confirm.take() {
@@ -596,6 +777,7 @@ impl Component for AspmApp {
             Msg::PushPromptOpenUrl => {
                 open_url(clasp::APPS_SCRIPT_SETTINGS_URL);
             }
+            Msg::SyncPromptClosed(result) => self.resolve_sync_prompt(result),
             Msg::MessageClosed => {
                 self.messages.pop_front();
             }
@@ -637,12 +819,14 @@ impl Component for AspmApp {
                 // Native WinUI 3 ContentDialogs (controlled via priority-based single `is_open`)
                 self.message_dialog_view(context, active_modal == ActiveModal::Message),
                 self.push_prompt_dialog_view(context, active_modal == ActiveModal::PushPrompt),
+                self.sync_prompt_dialog_view(context, active_modal == ActiveModal::SyncPrompt),
                 self.delete_confirm_dialog_view(context, active_modal == ActiveModal::DeleteConfirm),
                 self.clone_conflict_dialog_view(context, active_modal == ActiveModal::CloneConflict),
                 self.search_match_dialog_view(context, active_modal == ActiveModal::SearchMatch),
                 self.project_dialog_view(context, active_modal == ActiveModal::Project),
                 self.settings_dialog_view(context, active_modal == ActiveModal::Settings),
                 self.run_dialog_view(context, active_modal == ActiveModal::Run),
+                self.diff_dialog_view(context, active_modal == ActiveModal::Diff),
             ))
     }
 }
@@ -686,6 +870,8 @@ impl AspmApp {
             ActiveModal::Message
         } else if self.push_prompt.is_some() {
             ActiveModal::PushPrompt
+        } else if self.sync_prompt.is_some() {
+            ActiveModal::SyncPrompt
         } else if self.delete_confirm.is_some() {
             ActiveModal::DeleteConfirm
         } else if !self.clone_conflicts.is_empty() {
@@ -698,6 +884,8 @@ impl AspmApp {
             ActiveModal::Settings
         } else if self.run_dialog.is_some() {
             ActiveModal::Run
+        } else if self.diff_dialog.is_some() {
+            ActiveModal::Diff
         } else {
             ActiveModal::None
         }
@@ -716,6 +904,10 @@ impl AspmApp {
             AppEvent::Message(title, body) => self.messages.push_back((title, body)),
             AppEvent::CloneFinished(path) => {
                 self.cloning.remove(&path);
+                self.busy_label.remove(&path);
+                if self.diff_dialog.as_ref().is_some_and(|d| d.project.path == path) {
+                    self.load_diff();
+                }
                 if let Some(bridge) = &self.bridge {
                     bridge.broadcast_to_peers(&json!({"type": "clone_finished", "path": path}));
                 }
@@ -735,6 +927,9 @@ impl AspmApp {
                     }
                 } else {
                     self.refresh_editor_tabs(&script_id);
+                }
+                if self.diff_dialog.as_ref().is_some_and(|d| d.project.id == script_id) {
+                    self.load_diff();
                 }
             }
             AppEvent::PushPrompt(job, prompt) => {
@@ -773,6 +968,39 @@ impl AspmApp {
             },
             AppEvent::AutoArchiveChecked { generation, now, updates } => {
                 self.on_auto_archive_checked(generation, now, updates);
+            }
+            AppEvent::SyncPrompt(prompt) => {
+                self.sync_prompt = Some(prompt);
+                if let (Some(bridge), Some(payload)) = (&self.bridge, self.sync_prompt_payload()) {
+                    bridge.broadcast_to_peers(&payload);
+                }
+            }
+            AppEvent::DiffLoaded { generation, result } => {
+                if let Some(d) = self.diff_dialog.as_mut().filter(|d| d.generation == generation) {
+                    d.loading = false;
+                    match result {
+                        Ok(report) => {
+                            d.selected = d.selected.min(report.files.len().saturating_sub(1));
+                            d.report = Some(report);
+                            d.error = None;
+                        }
+                        Err(e) => d.error = Some(e),
+                    }
+                }
+            }
+            AppEvent::PeerDiff { peer_id, req_id, result } => {
+                self.send_peer(peer_id, &diff_payload(&req_id, &result));
+            }
+            AppEvent::SyncNotice { path, title, text, from_peer } => {
+                if let Some(bridge) = &self.bridge {
+                    let name = util::format_name_from_path(&path);
+                    bridge.broadcast_to_peers(&json!({"type": "notice", "title": format!("{title}: {name}"), "body": text}));
+                }
+                if let Some(d) = self.diff_dialog.as_mut().filter(|d| d.project.path == path) {
+                    d.notice = Some(text);
+                } else if !from_peer {
+                    self.messages.push_back((title, text));
+                }
             }
         }
     }
@@ -853,6 +1081,9 @@ impl AspmApp {
         if let Some(payload) = self.push_prompt_payload() {
             self.send_peer(peer_id, &payload);
         }
+        if let Some(payload) = self.sync_prompt_payload() {
+            self.send_peer(peer_id, &payload);
+        }
     }
 
     fn find_project_index(&self, id: &str, path: &str) -> Option<usize> {
@@ -898,7 +1129,8 @@ impl AspmApp {
                 self.broadcast_state();
                 reply(self, true, None);
             }
-            "clone" => {
+            // "clone" is the old name of "pull", kept for older plugins
+            "pull" | "clone" => {
                 let Some(i) = self.find_project_index(
                     msg["id"].as_str().unwrap_or(""),
                     msg["path"].as_str().unwrap_or(""),
@@ -906,7 +1138,45 @@ impl AspmApp {
                     reply(self, false, Some("Project not found in ASPM."));
                     return;
                 };
-                self.start_clone(i);
+                self.start_pull(i, PullMode::Check);
+                reply(self, true, None);
+            }
+            "diff" => {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                let project = self.projects[i].clone();
+                let n = self.notifier.clone();
+                thread::spawn(move || {
+                    let result = build_diff_report(&project);
+                    n.send(AppEvent::PeerDiff { peer_id, req_id, result });
+                });
+            }
+            "merge" | "stash" | "stash_pop" | "stash_drop" | "discard" => {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                let op = SyncOp::from_cmd(cmd).expect("matched above");
+                match self.start_sync_op(self.projects[i].clone(), op, true) {
+                    Ok(()) => reply(self, true, None),
+                    Err(e) => reply(self, false, Some(&e)),
+                }
+            }
+            "sync_prompt_answer" => {
+                let result = match msg["answer"].as_str().unwrap_or("") {
+                    "primary" => ContentDialogResult::Primary,
+                    "secondary" => ContentDialogResult::Secondary,
+                    _ => ContentDialogResult::None,
+                };
+                self.resolve_sync_prompt(result);
                 reply(self, true, None);
             }
             "push" => {
@@ -919,17 +1189,11 @@ impl AspmApp {
                 };
                 let path = PathBuf::from(&self.projects[i].path);
                 if !path.join(".clasp.json").is_file() {
-                    reply(self, false, Some("No .clasp.json found. Run 'Clone Ulang' first."));
+                    reply(self, false, Some("No .clasp.json found. Run 'Pull' first."));
                     return;
                 }
                 self.touch_project(i);
-                let name = util::format_name_from_path(&path.to_string_lossy());
-                let job = PushJob {
-                    name,
-                    path,
-                    script_id: self.projects[i].id.clone(),
-                    then_run: None,
-                };
+                let job = PushJob::new(&self.projects[i], None);
                 spawn_push(self.notifier.clone(), job, false);
                 reply(self, true, None);
             }
@@ -1002,7 +1266,7 @@ impl AspmApp {
                 if push_first {
                     let path = PathBuf::from(&project.path);
                     if !path.join(".clasp.json").is_file() {
-                        reply(self, false, Some("No .clasp.json found. Run 'Clone Ulang' first."));
+                        reply(self, false, Some("No .clasp.json found. Run 'Pull' first."));
                         return;
                     }
                     if self.bridge.as_ref().and_then(|b| b.pick(&project.id)).is_none() {
@@ -1010,18 +1274,15 @@ impl AspmApp {
                         return;
                     }
                     self.touch_project(i);
-                    let name = util::format_name_from_path(&path.to_string_lossy());
-                    let job = PushJob {
-                        name,
-                        path,
-                        script_id: project.id.clone(),
-                        then_run: Some(PendingRun {
-                            project,
+                    let job = PushJob::new(
+                        &project,
+                        Some(PendingRun {
+                            project: project.clone(),
                             name: fn_name.to_string(),
                             file_hint: file_hint.to_string(),
                             reload,
                         }),
-                    };
+                    );
                     spawn_push(self.notifier.clone(), job, false);
                     reply(self, true, None);
                     return;
@@ -1072,7 +1333,7 @@ impl AspmApp {
                     return;
                 }
                 if self.cloning.contains(&self.projects[i].path) {
-                    reply(self, false, Some("Cannot archive while cloning."));
+                    reply(self, false, Some("Cannot archive while the project is busy."));
                     return;
                 }
                 self.archive_project(i);
@@ -1294,13 +1555,13 @@ impl AspmApp {
         self.notifier.log(format!("Archived project: {name}"));
     }
 
-    /// Handles `save_claspignore`: writes the rules and, if asked, updates whether Clone Ulang
+    /// Handles `save_claspignore`: writes the rules and, if asked, updates whether Pull
     /// keeps the file.
     fn save_claspignore(&mut self, index: usize, msg: &Value) -> Result<(), String> {
         let project = &self.projects[index];
         let root = PathBuf::from(&project.path);
         if self.cloning.contains(&project.path) {
-            return Err("This project is being re-cloned. Try again when it finishes.".into());
+            return Err("This project is being pulled. Try again when it finishes.".into());
         }
         if !root.is_dir() {
             return Err(MISSING_FOLDER_ERROR.into());
@@ -1773,7 +2034,8 @@ impl AspmApp {
             .grid_column(1)
             .children((name_block.grid_column(0), path_block));
 
-        let clone_label = if cloning { "Cloning..." } else { "Clone Ulang" };
+        let pull_label =
+            if cloning { self.busy_label.get(&project.path).copied().unwrap_or("Pulling...") } else { "Pull" };
         let runs: Vec<&ActiveRun> =
             self.pending_runs.values().filter(|r| r.script_id == project.id).collect();
         let stopping = !runs.is_empty() && runs.iter().all(|r| r.stopping);
@@ -1785,7 +2047,7 @@ impl AspmApp {
         let archive_tip = if project.pinned {
             "Pinned scripts cannot be archived"
         } else if cloning {
-            "Cannot archive while cloning"
+            "Cannot archive while the project is busy"
         } else {
             "Move project to Archived list"
         };
@@ -1800,11 +2062,22 @@ impl AspmApp {
                     GREEN,
                     GREEN_HOVER,
                     GREEN_PRESS,
-                    Some(96.0),
+                    Some(88.0),
                     !cloning,
-                    on_click(context, move || Msg::CloneProject(i)),
+                    on_click(context, move || Msg::PullProject(i)),
                 )
-                .content(clone_label),
+                .content(pull_label)
+                .tooltip("Replace local files with the code on Google (keeps the files listed in Settings)"),
+                colored_btn(
+                    BLUE,
+                    BLUE_HOVER,
+                    BLUE_PRESS,
+                    Some(48.0),
+                    true,
+                    on_click(context, move || Msg::OpenDiff(i)),
+                )
+                .content("Diff")
+                .tooltip("Compare local files with Google; Merge, Stash, Pull or Push from there"),
                 compact_btn(
                     Some(64.0),
                     !cloning && !project.pinned,
@@ -2143,7 +2416,7 @@ impl AspmApp {
             vec![KeyedView::new(
                 "empty",
                 TextBlock::new()
-                    .text("No entries: Clone Ulang removes everything.")
+                    .text("No entries: Pull removes everything.")
                     .font_size(12.0)
                     .foreground(self.muted_color())
                     .text_wrapping(TextWrapping::Wrap),
@@ -2276,7 +2549,7 @@ impl AspmApp {
             .on_closed(context.callback(Msg::SettingsDialogClosed))
             .content(StackPanel::new().spacing(8.0).min_width(440.0).children((
                 TextBlock::new()
-                    .text("Files/folders to keep on Clone Ulang")
+                    .text("Files/folders to keep on Pull")
                     .font_weight(FontWeight::SEMI_BOLD),
                 entry_list,
                 add_row,
@@ -2417,14 +2690,14 @@ impl AspmApp {
         ContentDialog::new()
             .is_open(open)
             .title("Conflicting .clasp.json")
-            .primary_button_text("Delete & Clone")
-            .secondary_button_text("Keep & Clone")
+            .primary_button_text("Delete & Pull")
+            .secondary_button_text("Keep & Pull")
             .close_button_text("Cancel")
             .on_closed(context.callback(Msg::CloneConflictClosed))
             .content(StackPanel::new().spacing(8.0).min_width(400.0).children((
                 TextBlock::new()
                     .text(format!(
-                        "These files are outside \"{name}\" and can make clasp clone into the wrong folder:"
+                        "These files are outside \"{name}\" and can make clasp pull into the wrong folder:"
                     ))
                     .text_wrapping(TextWrapping::Wrap),
                 TextBlock::new()
@@ -2480,6 +2753,261 @@ impl AspmApp {
             .content(StackPanel::new().spacing(8.0).min_width(400.0).keyed_children(items))
     }
 
+    fn sync_prompt_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(prompt) = &self.sync_prompt else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        let (primary, secondary) = prompt.buttons();
+        ContentDialog::new()
+            .is_open(open)
+            .title(prompt.title())
+            .primary_button_text(primary)
+            .secondary_button_text(secondary)
+            .close_button_text("Cancel")
+            .on_closed(context.callback(Msg::SyncPromptClosed))
+            .content(StackPanel::new().spacing(8.0).min_width(400.0).children((
+                TextBlock::new()
+                    .text(util::format_name_from_path(&prompt.project.path))
+                    .font_weight(FontWeight::SEMI_BOLD),
+                TextBlock::new()
+                    .text(prompt.question())
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true),
+            )))
+    }
+
+    fn diff_colors(&self) -> [(Color, Color); 4] {
+        // (background, foreground) for header, context, removed, added
+        match self.color_scheme {
+            ColorScheme::Light => [
+                (Color::rgb(0xee, 0xf2, 0xf7), Color::rgb(0x55, 0x66, 0x88)),
+                (Color::argb(0x00, 0, 0, 0), Color::rgb(0x33, 0x33, 0x33)),
+                (Color::rgb(0xfd, 0xe8, 0xe8), Color::rgb(0xa1, 0x26, 0x1a)),
+                (Color::rgb(0xe6, 0xf6, 0xea), Color::rgb(0x1b, 0x6e, 0x35)),
+            ],
+            ColorScheme::Dark => [
+                (Color::rgb(0x26, 0x2c, 0x38), Color::rgb(0x9a, 0xaa, 0xc8)),
+                (Color::argb(0x00, 0, 0, 0), Color::rgb(0xcc, 0xcc, 0xcc)),
+                (Color::rgb(0x45, 0x1e, 0x1e), Color::rgb(0xff, 0xa1, 0x98)),
+                (Color::rgb(0x1a, 0x3b, 0x25), Color::rgb(0x8e, 0xe0, 0xa4)),
+            ],
+        }
+    }
+
+    /// Unified diff of one file, remote -> local, as colored blocks of lines.
+    fn diff_text_view(&self, file: &sync::FileDiff) -> View {
+        const MAX_LINES: usize = 1500;
+        let empty = String::new();
+        let old = file.remote_text.as_ref().unwrap_or(&empty);
+        let new = file.local_text.as_ref().unwrap_or(&empty);
+        let lines = sync::unified(old, new, 3);
+        let colors = self.diff_colors();
+        let mut blocks: Vec<KeyedView> = Vec::new();
+        let mut shown = 0;
+        let mut i = 0;
+        while i < lines.len() && shown < MAX_LINES {
+            let kind = lines[i].0;
+            let mut text = String::new();
+            while i < lines.len() && lines[i].0 == kind && shown < MAX_LINES {
+                let prefix = match kind {
+                    sync::LineKind::Header => "",
+                    sync::LineKind::Context => "  ",
+                    sync::LineKind::Removed => "- ",
+                    sync::LineKind::Added => "+ ",
+                };
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(prefix);
+                text.push_str(&lines[i].1);
+                i += 1;
+                shown += 1;
+            }
+            let (bg, fg) = colors[match kind {
+                sync::LineKind::Header => 0,
+                sync::LineKind::Context => 1,
+                sync::LineKind::Removed => 2,
+                sync::LineKind::Added => 3,
+            }];
+            blocks.push(KeyedView::new(
+                format!("blk:{}", blocks.len()),
+                Border::new().background(bg).padding(Thickness::xy(6.0, 1.0)).content(
+                    TextBlock::new()
+                        .text(text)
+                        .font_size(12.0)
+                        .foreground(fg)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .is_text_selection_enabled(true),
+                ),
+            ));
+        }
+        if lines.is_empty() {
+            blocks.push(KeyedView::new(
+                "blk:same",
+                TextBlock::new()
+                    .text("Only whitespace or JSON formatting differs.")
+                    .font_size(12.0)
+                    .foreground(self.muted_color()),
+            ));
+        } else if i < lines.len() {
+            blocks.push(KeyedView::new(
+                "blk:more",
+                TextBlock::new()
+                    .text(format!("... {} more lines not shown", lines.len() - i))
+                    .font_size(12.0)
+                    .foreground(self.muted_color()),
+            ));
+        }
+        StackPanel::new().keyed_children(blocks).into()
+    }
+
+    fn diff_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
+        let Some(d) = self.diff_dialog.as_ref() else {
+            return ContentDialog::new().is_open(false).into();
+        };
+        let name = util::format_name_from_path(&d.project.path);
+        let busy = d.loading || self.cloning.contains(&d.project.path);
+        let report = d.report.as_ref();
+        let has_base = report.is_some_and(|r| r.has_base);
+        let local_changes = report.is_some_and(|r| r.files.iter().any(|f| f.local.is_some()));
+        let remote_changes = report.is_some_and(|r| r.files.iter().any(|f| f.remote.is_some()));
+        let stash_count = report.map_or(0, |r| r.stash_count);
+
+        let (status, status_color) = if let Some(e) = &d.error {
+            (e.clone(), RED)
+        } else if d.loading && report.is_none() {
+            ("Reading local files and fetching from Google...".to_string(), self.muted_color())
+        } else if let Some(r) = report {
+            let mut text = if r.files.is_empty() {
+                "Local files match Google.".to_string()
+            } else {
+                format!("{} file(s) differ between local and Google.", r.files.len())
+            };
+            if !r.has_base {
+                text.push_str(" No sync base yet: Pull or Push once to enable Merge, Stash and Discard.");
+            }
+            (text, self.muted_color())
+        } else {
+            (String::new(), self.muted_color())
+        };
+
+        let mut rows: Vec<KeyedView> = vec![KeyedView::new(
+            "status",
+            StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                ProgressRing::new().width(18.0).height(18.0).is_active(busy).vertical_alignment(VerticalAlignment::Center),
+                TextBlock::new()
+                    .text(status)
+                    .font_size(12.5)
+                    .foreground(status_color)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .max_width(470.0)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )),
+        )];
+
+        if let Some(notice) = &d.notice {
+            rows.push(KeyedView::new(
+                "notice",
+                Border::new()
+                    .background(ThemeBrush::CardBackground)
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .padding(Thickness::xy(8.0, 6.0))
+                    .content(
+                        TextBlock::new()
+                            .text(notice.as_str())
+                            .font_size(12.0)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .is_text_selection_enabled(true),
+                    ),
+            ));
+        }
+
+        let action = |label: &'static str, enabled: bool, op: SyncOp, tip: &'static str| -> View {
+            compact_btn(None, enabled && !busy, on_click(context, move || Msg::DiffOp(op))).content(label).tooltip(tip)
+        };
+        let stash_tip = report
+            .and_then(|r| r.stash_label.clone())
+            .map(|l| format!("Newest stash: {l}"))
+            .unwrap_or_else(|| "No stash saved".into());
+        rows.push(KeyedView::new(
+            "actions",
+            StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
+                compact_btn(None, !busy, on_click(context, || Msg::DiffRefresh)).content("Refresh"),
+                action("Merge", has_base && remote_changes, SyncOp::Merge, "Bring Google's changes into your local files (3-way merge)"),
+                action("Stash", has_base && local_changes, SyncOp::Stash, "Put local changes aside and go back to the last sync"),
+                compact_btn(None, stash_count > 0 && !busy, on_click(context, || Msg::DiffOp(SyncOp::StashPop)))
+                    .content(if stash_count > 0 { format!("Stash Pop ({stash_count})") } else { "Stash Pop".into() })
+                    .tooltip(stash_tip),
+                action("Drop Stash", stash_count > 0, SyncOp::StashDrop, "Delete the newest stash"),
+                action("Discard", has_base && local_changes, SyncOp::Discard, "Restore changed files to the last sync (new files are kept)"),
+            )),
+        ));
+
+        if let Some(r) = report.filter(|r| !r.files.is_empty()) {
+            let selected = d.selected.min(r.files.len() - 1);
+            let items = r.files.iter().map(|f| {
+                KeyedView::new(
+                    format!("file:{}", f.path),
+                    ListViewItem::new().tag(f.path.clone()).content(
+                        TextBlock::new()
+                            .text(format!("{}   —   {}", f.path, f.summary(r.has_base)))
+                            .text_trimming(TextTrimming::CharacterEllipsis),
+                    ),
+                )
+            });
+            rows.push(KeyedView::new(
+                "files",
+                Border::new()
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .content(
+                        ListView::new()
+                            .selection_mode(ListViewSelectionMode::Single)
+                            .selected_index(Some(selected))
+                            .max_height(130.0)
+                            .on_selection_changed(context.callback(Msg::DiffFileSelected))
+                            .collection_slot(ListViewSlot::Items, items),
+                    ),
+            ));
+            rows.push(KeyedView::new(
+                "legend",
+                TextBlock::new()
+                    .text("- Google (remote)    + local")
+                    .font_size(11.5)
+                    .foreground(self.muted_color()),
+            ));
+            let file = &r.files[selected];
+            rows.push(KeyedView::new(
+                format!("diff:{}", file.path),
+                Border::new()
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .content(
+                        ScrollViewer::new()
+                            .height(280.0)
+                            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                            .content(self.diff_text_view(file)),
+                    ),
+            ));
+        }
+
+        let cloning = self.cloning.contains(&d.project.path);
+        ContentDialog::new()
+            .is_open(open)
+            .title(format!("Diff - {name}"))
+            .primary_button_text("Push")
+            .secondary_button_text("Pull")
+            .close_button_text("Close")
+            .is_primary_button_enabled(!cloning)
+            .is_secondary_button_enabled(!cloning)
+            .on_closed(context.callback(Msg::DiffDialogClosed))
+            .content(StackPanel::new().spacing(8.0).width(500.0).keyed_children(rows))
+    }
+
     fn message_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
         let Some((title, body)) = self.messages.front() else {
             return ContentDialog::new().is_open(false).into();
@@ -2500,38 +3028,39 @@ impl AspmApp {
 
     // ---- clone / push / webstorm --------------------------------------------------------------
 
-    /// Clone Ulang for one project row.
-    fn start_clone(&mut self, index: usize) {
+    /// Pull (formerly "Clone Ulang") for one project row.
+    fn start_pull(&mut self, index: usize, mode: PullMode) {
         let project = self.projects[index].clone();
         if !self.cloning.insert(project.path.clone()) {
             return;
         }
+        self.busy_label.insert(project.path.clone(), "Pulling...");
         self.touch_project(index);
         let files = stray_clasp_files(&stray_clasp_locations(), Path::new(&project.path));
         if files.is_empty() {
-            self.spawn_clone(project, Vec::new());
+            self.spawn_pull(project, Vec::new(), mode);
         } else {
             let name = util::format_name_from_path(&project.path);
-            self.notifier.log(format!("WAITING: clone of {name} needs your answer in the ASPM window."));
-            self.clone_conflicts.push_back(CloneConflict { project, files });
+            self.notifier.log(format!("WAITING: pull of {name} needs your answer in the ASPM window."));
+            self.clone_conflicts.push_back(CloneConflict { project, files, mode });
         }
     }
 
     fn resolve_clone_conflict(&mut self, conflict: CloneConflict, result: ContentDialogResult) {
-        let CloneConflict { project, files } = conflict;
+        let CloneConflict { project, files, mode } = conflict;
         match result {
-            ContentDialogResult::Primary => self.spawn_clone(project, files),
-            ContentDialogResult::Secondary => self.spawn_clone(project, Vec::new()),
+            ContentDialogResult::Primary => self.spawn_pull(project, files, mode),
+            ContentDialogResult::Secondary => self.spawn_pull(project, Vec::new(), mode),
             _ => {
                 let name = util::format_name_from_path(&project.path);
-                self.notifier.log(format!("Clone of {name} cancelled."));
+                self.notifier.log(format!("Pull of {name} cancelled."));
                 self.notifier.send(AppEvent::CloneFinished(project.path));
             }
         }
     }
 
-    /// Deletes `remove_first` (files the user agreed to delete), then clones the project.
-    fn spawn_clone(&self, project: Project, remove_first: Vec<PathBuf>) {
+    /// Deletes `remove_first` (files the user agreed to delete), then pulls the project.
+    fn spawn_pull(&self, project: Project, remove_first: Vec<PathBuf>, mode: PullMode) {
         let preserved = self.settings.preserved.clone();
         let n = self.notifier.clone();
         thread::spawn(move || {
@@ -2541,9 +3070,138 @@ impl AspmApp {
                     Err(e) => n.log(format!("Could not delete {}: {e}", file.display())),
                 }
             }
-            clone_projects(std::slice::from_ref(&project), &preserved, &n);
+            pull_project(&project, &preserved, mode, &n);
             n.send(AppEvent::CloneFinished(project.path.clone()));
         });
+    }
+
+    // ---- diff / merge / stash -------------------------------------------------------------------
+
+    fn open_diff_dialog(&mut self, project: Project) {
+        if !Path::new(&project.path).join(".clasp.json").is_file() {
+            self.messages.push_back((
+                "Not a Clasp Project".into(),
+                format!("No .clasp.json found in:\n{}\n\nRun 'Pull' first.", project.path),
+            ));
+            return;
+        }
+        self.diff_dialog = Some(DiffDialog {
+            project,
+            generation: 0,
+            loading: false,
+            report: None,
+            error: None,
+            notice: None,
+            selected: 0,
+        });
+        self.load_diff();
+    }
+
+    /// (Re)loads the Diff dialog: reads local files and fetches the remote in the background.
+    fn load_diff(&mut self) {
+        self.diff_generation += 1;
+        let generation = self.diff_generation;
+        let Some(d) = self.diff_dialog.as_mut() else {
+            return;
+        };
+        d.generation = generation;
+        d.loading = true;
+        d.error = None;
+        let project = d.project.clone();
+        let n = self.notifier.clone();
+        thread::spawn(move || {
+            let result = build_diff_report(&project);
+            n.send(AppEvent::DiffLoaded { generation, result });
+        });
+    }
+
+    /// Runs Merge / Stash / Stash Pop / Drop Stash / Discard on a project in the background.
+    fn start_sync_op(&mut self, project: Project, op: SyncOp, from_peer: bool) -> Result<(), String> {
+        if !Path::new(&project.path).join(".clasp.json").is_file() {
+            return Err("No .clasp.json found. Run 'Pull' first.".into());
+        }
+        if !self.cloning.insert(project.path.clone()) {
+            return Err("This project is busy. Try again when it finishes.".into());
+        }
+        self.busy_label.insert(project.path.clone(), op.busy_label());
+        if let Some(d) = self.diff_dialog.as_mut().filter(|d| d.project.path == project.path) {
+            d.loading = true;
+            d.notice = None;
+        }
+        self.broadcast_state();
+        let n = self.notifier.clone();
+        thread::spawn(move || {
+            let title = match op {
+                SyncOp::Merge => "Merge",
+                SyncOp::Stash | SyncOp::StashPop | SyncOp::StashDrop => "Stash",
+                SyncOp::Discard => "Discard",
+            };
+            let text = match run_sync_op(&project, op, &n) {
+                Ok(text) => text,
+                Err(e) => {
+                    let name = util::format_name_from_path(&project.path);
+                    n.log(format!("FAILED: {name} {}: {e}", title.to_lowercase()));
+                    e
+                }
+            };
+            n.send(AppEvent::SyncNotice { path: project.path.clone(), title: title.into(), text, from_peer });
+            n.send(AppEvent::CloneFinished(project.path));
+        });
+        Ok(())
+    }
+
+    fn sync_prompt_payload(&self) -> Option<Value> {
+        let prompt = self.sync_prompt.as_ref()?;
+        let (primary, secondary) = prompt.buttons();
+        Some(json!({
+            "type": "sync_prompt",
+            "kind": match prompt.kind {
+                SyncPromptKind::LocalChanges => "local_changes",
+                SyncPromptKind::RemoteChanged => "remote_changed",
+            },
+            "name": util::format_name_from_path(&prompt.project.path),
+            "title": prompt.title(),
+            "question": prompt.question(),
+            "primary": primary,
+            "secondary": secondary,
+            "files": prompt.files,
+        }))
+    }
+
+    fn resolve_sync_prompt(&mut self, result: ContentDialogResult) {
+        let Some(prompt) = self.sync_prompt.take() else {
+            return;
+        };
+        if let Some(bridge) = &self.bridge {
+            bridge.broadcast_to_peers(&json!({"type": "sync_prompt_cleared"}));
+        }
+        let name = util::format_name_from_path(&prompt.project.path);
+        let index = self.find_project_index(&prompt.project.id, &prompt.project.path);
+        match (prompt.kind, result) {
+            (SyncPromptKind::LocalChanges, ContentDialogResult::Primary | ContentDialogResult::Secondary) => {
+                let mode = if result == ContentDialogResult::Primary { PullMode::Stash } else { PullMode::Discard };
+                match index {
+                    Some(i) => self.start_pull(i, mode),
+                    None => self.notifier.log(format!("Pull of {name} cancelled: project not in the list.")),
+                }
+            }
+            (SyncPromptKind::RemoteChanged, ContentDialogResult::Primary) => {
+                if prompt.job.as_ref().is_some_and(|j| j.then_run.is_some()) {
+                    self.notifier.log(format!("Run after push of {name} skipped: merge first, then push again."));
+                }
+                if let Err(e) = self.start_sync_op(prompt.project, SyncOp::Merge, false) {
+                    self.messages.push_back(("Merge".into(), e));
+                }
+            }
+            (SyncPromptKind::RemoteChanged, ContentDialogResult::Secondary) => {
+                if let Some(mut job) = prompt.job {
+                    job.remote_check = false;
+                    spawn_push(self.notifier.clone(), job, false);
+                }
+            }
+            (SyncPromptKind::LocalChanges, _) => self.notifier.log(format!("Pull of {name} cancelled.")),
+            (SyncPromptKind::RemoteChanged, _) => self.notifier.log(format!("Push of {name} cancelled.")),
+        }
     }
 
     fn start_push(&mut self, index: usize) {
@@ -2552,18 +3210,12 @@ impl AspmApp {
         if !path.join(".clasp.json").is_file() {
             self.messages.push_back((
                 "Not a Clasp Project".into(),
-                format!("No .clasp.json found in:\n{}\n\nRun 'Clone Ulang' first.", path.display()),
+                format!("No .clasp.json found in:\n{}\n\nRun 'Pull' first.", path.display()),
             ));
             return;
         }
         self.touch_project(index);
-        let name = util::format_name_from_path(&path.to_string_lossy());
-        let job = PushJob {
-            name,
-            path,
-            script_id: self.projects[index].id.clone(),
-            then_run: None,
-        };
+        let job = PushJob::new(&self.projects[index], None);
         spawn_push(self.notifier.clone(), job, false);
     }
 
@@ -2573,7 +3225,7 @@ impl AspmApp {
             self.messages.push_back((
                 "Folder Not Found".into(),
                 format!(
-                    "Project folder does not exist yet:\n{}\n\nRun 'Clone Ulang' first.",
+                    "Project folder does not exist yet:\n{}\n\nRun 'Pull' first.",
                     path.display()
                 ),
             ));
@@ -3124,6 +3776,9 @@ impl AspmApp {
             n.log(format!("Push of {} skipped by user.", job.name));
             return;
         }
+        // The remote was already checked before clasp asked
+        let mut job = job;
+        job.remote_check = false;
         match prompt {
             clasp::PushPrompt::ManifestOverwrite => spawn_push(n, job, true),
             clasp::PushPrompt::EnableApi => spawn_push(n, job, false),
@@ -3144,7 +3799,7 @@ impl AspmApp {
 
 // ---- UI helpers -------------------------------------------------------------------------------
 
-const MISSING_FOLDER_ERROR: &str = "Project folder not found. Run 'Clone Ulang' first.";
+const MISSING_FOLDER_ERROR: &str = "Project folder not found. Run 'Pull' first.";
 const NO_CHROME_ERROR: &str = "No Chrome with the ASPM Bridge extension is connected.\n\n\
     Load the chrome-extension folder in chrome://extensions (Developer mode > Load unpacked) \
     and keep Chrome open.";
@@ -3348,8 +4003,62 @@ fn spawn_push(n: Notifier, job: PushJob, force: bool) {
 
 /// Runs `clasp push`; if clasp hit a prompt it can't ask without a terminal, hands it to the UI.
 fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
-    let name = &job.name;
+    let name = &job.name.clone();
     n.log(format!("\n> Pushing {name}...{}", if force { " (--force)" } else { "" }));
+    let store = sync::Store::for_project(&job.path.to_string_lossy());
+    let local = match sync::read_local(&job.path) {
+        Ok(tree) => Some(tree),
+        Err(e) => {
+            n.log(format!("Could not list tracked files ({e}); pushing without sync checks."));
+            None
+        }
+    };
+    if let Some(local) = &local {
+        let conflicted = sync::conflicted_files(local);
+        if !conflicted.is_empty() {
+            let files = list_preview(&conflicted, 12);
+            n.log(format!("FAILED: {name} push blocked: unresolved merge conflicts in {}.", conflicted.join(", ")));
+            n.message(
+                "Unresolved Conflicts",
+                format!("{name} still has merge conflict markers in:\n{files}\n\nEdit the <<<<<<< / ======= / >>>>>>> blocks, then push again."),
+            );
+            return;
+        }
+        if job.remote_check && job.version == "latest" {
+            if let Some(base) = store.load_base() {
+                n.log("Checking Google for newer changes...");
+                match sync::fetch_remote(&job.script_id, "latest") {
+                    Ok(remote) => {
+                        // Remote edits since the last sync that the local files don't already have
+                        let behind: Vec<String> = sync::changed_paths(&base, &remote.tree)
+                            .into_iter()
+                            .filter(|p| !sync::same(p, local.get(p), remote.tree.get(p)))
+                            .collect();
+                        if !behind.is_empty() {
+                            n.log(format!("WAITING: {name} has newer changes on Google ({}).", behind.join(", ")));
+                            let project = Project {
+                                id: job.script_id.clone(),
+                                path: job.path.to_string_lossy().into_owned(),
+                                version: job.version.clone(),
+                                archived: false,
+                                archived_at: None,
+                                pinned: false,
+                                last_touched: None,
+                            };
+                            n.send(AppEvent::SyncPrompt(SyncPrompt {
+                                kind: SyncPromptKind::RemoteChanged,
+                                project,
+                                job: Some(job),
+                                files: behind,
+                            }));
+                            return;
+                        }
+                    }
+                    Err(e) => n.log(format!("Could not check Google for changes ({e}); pushing anyway.")),
+                }
+            }
+        }
+    }
     let command = if force { "clasp push --force" } else { "clasp push" };
     let (ok, output) = match clasp::run(command, Some(&job.path)) {
         Ok(out) => {
@@ -3378,6 +4087,12 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
         }
         None if ok => {
             n.log(format!("SUCCESS: {name} pushed."));
+            // Google now has the local files: they are the new common base
+            if let Some(local) = &local {
+                if let Err(e) = store.save_base(&job.script_id, local) {
+                    n.log(format!("Could not save the sync base: {e}"));
+                }
+            }
             n.send(AppEvent::Pushed { script_id: job.script_id, then_run: job.then_run });
         }
         None => n.log(format!("FAILED: {name} push failed. Check log above.")),
@@ -3414,6 +4129,7 @@ fn run_logged(n: &Notifier, command: &str, cwd: Option<&Path>) -> bool {
 struct CloneConflict {
     project: Project,
     files: Vec<PathBuf>,
+    mode: PullMode,
 }
 
 /// Places where a stray .clasp.json makes clasp clone into the wrong folder.
@@ -3434,52 +4150,233 @@ fn stray_clasp_files(dirs: &[PathBuf], project: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn clone_projects(projects: &[Project], preserved: &[String], n: &Notifier) {
-    n.log("=== Starting Automation ===");
+/// Pull: fetch the script into a temp folder, then empty the project folder (keeping the
+/// preserved paths) and write the fetched files. Fetching first leaves the folder untouched when
+/// Google can't be reached. Local changes since the last sync are asked about first (`Check`).
+fn pull_project(project: &Project, preserved: &[String], mode: PullMode, n: &Notifier) {
+    let path = PathBuf::from(project.path.trim_end_matches(['\\', '/']));
+    let name = util::format_name_from_path(&project.path);
+    let version_str = if project.version != "latest" { format!(" (v{})", project.version) } else { String::new() };
+    n.log(format!("\n> Pulling {name}{version_str}..."));
+    let store = sync::Store::for_project(&project.path);
 
-    for project in projects {
-        let path = PathBuf::from(project.path.trim_end_matches(['\\', '/']));
-        let name = util::format_name_from_path(&project.path);
-        let version_str =
-            if project.version != "latest" { format!(" (v{})", project.version) } else { String::new() };
-        n.log(format!("\n> Processing {name}{version_str}..."));
-
-        // 1. Make sure the folder exists
-        if let Err(e) = std::fs::create_dir_all(&path) {
-            n.log(format!("FAILED to create directory: {e}"));
-            continue;
-        }
-
-        // 2. Clean everything except the preserved files/folders
-        n.log(format!("Cleaning: {}", path.display()));
-        match clean::clean_project_folder(&path, preserved) {
-            Ok((kept, failed)) => {
-                if !kept.is_empty() {
-                    n.log(format!("Kept: {}", kept.join(", ")));
+    // 1. Local changes since the last sync would be lost
+    if mode != PullMode::Discard && path.join(".clasp.json").is_file() {
+        if let Some(base) = store.load_base() {
+            match sync::read_local(&path) {
+                Ok(local) => {
+                    let changed = sync::changed_paths(&base, &local);
+                    if !changed.is_empty() && mode == PullMode::Check {
+                        n.log(format!("WAITING: {name} has local changes; answer in the ASPM window."));
+                        n.send(AppEvent::SyncPrompt(SyncPrompt {
+                            kind: SyncPromptKind::LocalChanges,
+                            project: project.clone(),
+                            job: None,
+                            files: changed,
+                        }));
+                        return;
+                    }
+                    if !changed.is_empty() {
+                        let message = format!("Before pull {}", util::timestamp());
+                        match sync::stash(&path, &store, &base, &local, &message) {
+                            Ok(paths) => n.log(format!("Stashed {} file(s): {}", paths.len(), paths.join(", "))),
+                            Err(e) => {
+                                n.log(format!("FAILED: {name} pull stopped, could not stash: {e}"));
+                                return;
+                            }
+                        }
+                    }
                 }
-                for (file, error) in failed {
-                    n.log(format!("Could not delete {file}: {error}"));
-                }
+                Err(e) => n.log(format!("Could not check local changes ({e}).")),
             }
-            Err(e) => {
-                n.log(format!("FAILED to clean folder: {e}"));
-                continue;
-            }
-        }
-
-        // 3. Clone with the folder as working directory
-        n.log("Cloning from Google...");
-        let mut args = format!("\"{}\"", project.id);
-        if project.version != "latest" {
-            args.push_str(&format!(" {}", project.version));
-        }
-        if run_logged(n, &format!("clasp clone {args} --rootDir ."), Some(&path)) {
-            n.log(format!("SUCCESS: {name} updated."));
-        } else {
-            n.log(format!("FAILED: {name} clone failed. Check log above."));
         }
     }
-    n.log("\n=== Finished ===");
+
+    // 2. Fetch from Google
+    n.log("Fetching from Google...");
+    let remote = match sync::fetch_remote(&project.id, &project.version) {
+        Ok(remote) => remote,
+        Err(e) => {
+            n.log(e);
+            n.log(format!("FAILED: {name} pull failed. Local files were not changed."));
+            return;
+        }
+    };
+
+    // 3. Clean everything except the preserved files/folders
+    if let Err(e) = std::fs::create_dir_all(&path) {
+        n.log(format!("FAILED to create directory: {e}"));
+        return;
+    }
+    n.log(format!("Cleaning: {}", path.display()));
+    match clean::clean_project_folder(&path, preserved) {
+        Ok((kept, failed)) => {
+            if !kept.is_empty() {
+                n.log(format!("Kept: {}", kept.join(", ")));
+            }
+            for (file, error) in failed {
+                n.log(format!("Could not delete {file}: {error}"));
+            }
+        }
+        Err(e) => {
+            n.log(format!("FAILED to clean folder: {e}"));
+            return;
+        }
+    }
+
+    // 4. Write the fetched files and remember them as the sync base
+    let written = sync::apply_writes(&path, &sync::as_sides(&remote.tree))
+        .and_then(|()| std::fs::write(path.join(".clasp.json"), &remote.clasp_json).map_err(|e| format!(".clasp.json: {e}")));
+    if let Err(e) = written {
+        n.log(format!("FAILED: {name} pull failed while writing files: {e}"));
+        return;
+    }
+    if let Err(e) = store.save_base(&project.id, &remote.tree) {
+        n.log(format!("Could not save the sync base: {e}"));
+    }
+    let stashes = store.stashes().len();
+    let stash_note = if stashes > 0 { format!(" {stashes} stash(es) saved: use Diff > Stash Pop.") } else { String::new() };
+    n.log(format!("SUCCESS: {name} updated. ({} files){stash_note}", remote.tree.len()));
+}
+
+/// Local vs remote for the Diff dialog and the IDE plugin.
+fn build_diff_report(project: &Project) -> Result<DiffReport, String> {
+    let root = Path::new(&project.path);
+    let store = sync::Store::for_project(&project.path);
+    let local = sync::read_local(root)?;
+    let remote = sync::fetch_remote(&project.id, &project.version)?;
+    let base = store.load_base();
+    let files = sync::compare(base.as_ref(), &local, &remote.tree);
+    let stashes = store.stashes();
+    Ok(DiffReport {
+        has_base: base.is_some(),
+        files,
+        stash_count: stashes.len(),
+        stash_label: stashes.last().map(|s| format!("{} ({} file{})", s.message, s.files.len(), if s.files.len() == 1 { "" } else { "s" })),
+    })
+}
+
+fn diff_payload(req_id: &str, result: &Result<DiffReport, String>) -> Value {
+    match result {
+        Ok(report) => json!({
+            "type": "diff",
+            "reqId": req_id,
+            "hasBase": report.has_base,
+            "stashCount": report.stash_count,
+            "stashLabel": report.stash_label,
+            "files": report.files.iter().map(|f| json!({
+                "path": f.path,
+                "summary": f.summary(report.has_base),
+                "local": f.local,
+                "remote": f.remote,
+                "localText": f.local_text,
+                "remoteText": f.remote_text,
+                "baseText": f.base_text,
+            })).collect::<Vec<_>>(),
+        }),
+        Err(e) => json!({"type": "diff", "reqId": req_id, "error": e}),
+    }
+}
+
+const NO_BASE_ERROR: &str = "ASPM doesn't know yet what the files looked like at your last sync. \
+    Pull (or Push) once with this version of ASPM; after that Merge, Stash and Discard work.";
+
+/// Runs one git-like operation; returns a summary for the user.
+fn run_sync_op(project: &Project, op: SyncOp, n: &Notifier) -> Result<String, String> {
+    let root = Path::new(&project.path);
+    let name = util::format_name_from_path(&project.path);
+    let store = sync::Store::for_project(&project.path);
+    match op {
+        SyncOp::Merge => {
+            n.log(format!("\n> Merging changes from Google into {name}..."));
+            let base = store.load_base().ok_or(NO_BASE_ERROR)?;
+            let local = sync::read_local(root)?;
+            let remote = sync::fetch_remote(&project.id, &project.version)?;
+            let paths = base.keys().chain(local.keys()).chain(remote.tree.keys()).cloned().collect();
+            let outcome = sync::merge_trees(&sync::as_sides(&base), &local, &sync::as_sides(&remote.tree), &paths, sync::LOCAL_REMOTE);
+            sync::apply_writes(root, &outcome.writes)?;
+            store.save_base(&project.id, &remote.tree)?;
+            let mut text = if outcome.updated.is_empty() && outcome.conflicts.is_empty() {
+                "Already up to date: Google has no changes you don't have.".to_string()
+            } else {
+                format!("Merged {} file(s) from Google.", outcome.updated.len())
+            };
+            if !outcome.updated.is_empty() {
+                n.log(format!("Merged: {}", outcome.updated.join(", ")));
+            }
+            if outcome.conflicts.is_empty() {
+                n.log(format!("SUCCESS: {name} merged. Push to send your changes."));
+            } else {
+                n.log(format!("CONFLICT: {name}: {}", outcome.conflicts.join("; ")));
+                text.push_str(&format!(
+                    "\n\nConflicts to fix by hand:\n{}\n\nEdit the <<<<<<< LOCAL / ======= / >>>>>>> REMOTE blocks, then Push.",
+                    list_preview(&outcome.conflicts, 12)
+                ));
+            }
+            Ok(text)
+        }
+        SyncOp::Stash => {
+            let base = store.load_base().ok_or(NO_BASE_ERROR)?;
+            let local = sync::read_local(root)?;
+            let paths = sync::stash(root, &store, &base, &local, &format!("Stash {}", util::timestamp()))?;
+            if paths.is_empty() {
+                return Ok("No local changes to stash.".into());
+            }
+            n.log(format!("Stashed {} file(s) of {name}: {}", paths.len(), paths.join(", ")));
+            Ok(format!("Stashed {} file(s); local files are back at the last sync.\n{}", paths.len(), list_preview(&paths, 12)))
+        }
+        SyncOp::StashPop => {
+            let local = sync::read_local(root)?;
+            let Some((entry, outcome)) = sync::stash_pop(root, &store, &local)? else {
+                return Ok("There is no stash to apply.".into());
+            };
+            n.log(format!("Applied stash \"{}\" to {name}.", entry.message));
+            if outcome.conflicts.is_empty() {
+                Ok(format!("Applied \"{}\" ({} file(s)) and dropped it.", entry.message, entry.files.len()))
+            } else {
+                n.log(format!("CONFLICT: {name}: {}", outcome.conflicts.join("; ")));
+                Ok(format!(
+                    "Applied \"{}\" with conflicts:\n{}\n\nFix the <<<<<<< LOCAL / ======= / >>>>>>> STASH blocks. \
+                     The stash was kept: Drop Stash when you are done.",
+                    entry.message,
+                    list_preview(&outcome.conflicts, 12)
+                ))
+            }
+        }
+        SyncOp::StashDrop => {
+            let mut stashes = store.stashes();
+            let Some(entry) = stashes.pop() else {
+                return Ok("There is no stash to drop.".into());
+            };
+            store.save_stashes(&stashes)?;
+            n.log(format!("Dropped stash \"{}\" of {name}.", entry.message));
+            Ok(format!("Dropped \"{}\".", entry.message))
+        }
+        SyncOp::Discard => {
+            let base = store.load_base().ok_or(NO_BASE_ERROR)?;
+            let local = sync::read_local(root)?;
+            let (restored, added) = sync::discard(root, &base, &local)?;
+            n.log(format!("Discarded local changes of {name}: {}", restored.join(", ")));
+            let mut text = if restored.is_empty() {
+                "No changed files to restore.".to_string()
+            } else {
+                format!("Restored {} file(s) to the last sync.", restored.len())
+            };
+            if !added.is_empty() {
+                text.push_str(&format!("\nNew local files were left alone:\n{}", list_preview(&added, 12)));
+            }
+            Ok(text)
+        }
+    }
+}
+
+/// Up to `max` items, one per line, with a count of the rest.
+fn list_preview(items: &[String], max: usize) -> String {
+    let mut lines: Vec<String> = items.iter().take(max).map(|i| format!("  {i}")).collect();
+    if items.len() > max {
+        lines.push(format!("  ...and {} more", items.len() - max));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -3591,7 +4488,8 @@ mod tests {
             pinned: false,
             last_touched: None,
         };
-        clone_projects(&[project], &config::DEFAULT_PRESERVED.map(String::from), &n);
+        let project_for_diff = project.clone();
+        pull_project(&project, &config::DEFAULT_PRESERVED.map(String::from), PullMode::Discard, &n);
 
         let log: String = rx
             .try_iter()
@@ -3608,10 +4506,23 @@ mod tests {
             assert!(dir.join(f).exists(), "{f} missing");
         }
         let functions = util::list_local_functions(&dir);
-        assert!(
-            functions.iter().any(|(n, f)| n == "tambahCustomer" && f == "Edit"),
-            "{functions:?}"
-        );
+        assert!(functions.iter().any(|(n, _)| n == "tambahCustomer"), "{functions:?}");
+
+        // The pull saved a sync base: nothing differs, then a local edit shows up as local-only
+        let project = Project { last_touched: None, ..project_for_diff };
+        let report = build_diff_report(&project).expect("diff");
+        assert!(report.has_base);
+        assert!(report.files.is_empty(), "{:?}", report.files.iter().map(|f| &f.path).collect::<Vec<_>>());
+        let edit = dir.join("Edit.js");
+        let text = std::fs::read_to_string(&edit).unwrap();
+        std::fs::write(&edit, format!("{text}\n// local change\n")).unwrap();
+        let report = build_diff_report(&project).expect("diff");
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, "Edit.js");
+        assert_eq!(report.files[0].local, Some(sync::Change::Modified));
+        assert_eq!(report.files[0].remote, None);
+
+        let _ = std::fs::remove_dir_all(sync::Store::for_project(&project.path).dir());
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! "Clone Ulang" cleanup: empty a project folder except the preserved paths.
+//! Pull cleanup (formerly "Clone Ulang"): empty a project folder except the preserved paths.
 
 use std::collections::HashSet;
 use std::fs;

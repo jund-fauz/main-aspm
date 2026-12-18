@@ -124,7 +124,7 @@ where
     entries
 }
 
-/// App settings (preserved Clone Ulang paths and auto-archive policy); defaults when missing or unreadable.
+/// App settings (paths preserved on Pull and auto-archive policy); defaults when missing or unreadable.
 pub fn load_settings() -> Settings {
     let mut settings = std::fs::read(settings_file())
         .ok()

@@ -3,14 +3,23 @@
 Windows app to clone, push and run Google Apps Script projects with
 [clasp](https://github.com/google/clasp), written in Rust (WinUI 3 via `windows-reactor`).
 
-- **Clone Ulang**: re-clones the checked projects, keeping the files listed in **Settings**
-  (default `.idea`, `.gitignore`, `global.d.ts`, `index.d.ts`, `tsconfig.json`).
+- **Pull** (formerly *Clone Ulang*): replaces the local files with the code on Google, keeping the
+  files listed in **Settings** (default `.idea`, `.gitignore`, `global.d.ts`, `index.d.ts`,
+  `tsconfig.json`). It fetches first, so a failed fetch leaves the folder untouched, and asks
+  before overwriting local changes (*Stash & Pull* / *Discard & Pull*).
+- **Diff**: local files vs Google, file by file, with git-like actions: **Merge** (3-way, conflicts
+  marked with `<<<<<<< LOCAL` / `=======` / `>>>>>>> REMOTE`), **Stash**, **Stash Pop**,
+  **Drop Stash**, **Discard**, plus Pull and Push.
+- **Push** refuses to push files with unresolved conflict markers, and asks (*Merge* / *Force Push*)
+  when Google has changes made since your last Pull/Push.
 - **Add Project**: by script ID, editor URL, or title (title search covers standalone scripts only).
-- Per project: **Del**, **Edit**, **Push** (`clasp push`), **Run** (runs a function in Chrome
+- Per project: **Pull**, **Diff**, **Del**, **Edit**, **Push** (`clasp push`), **Run** (runs a function in Chrome
   through the [ASPM Bridge extension](chrome-extension/README.md)), **WebStorm**.
 
 Projects and settings live in `%USERPROFILE%\.clasp_automator_config.json` and
-`%USERPROFILE%\.clasp_automator_settings.json`.
+`%USERPROFILE%\.clasp_automator_settings.json`. The sync base (the files as of the last
+Pull/Push/Merge) and stashes live in `%USERPROFILE%\.aspm\sync\<folder>-<hash>\`, outside the
+project so clasp never pushes them. Tracked files are what `clasp status --json` lists.
 
 Requires Node.js with clasp installed and logged in (`npm i -g @google/clasp`, `clasp login`).
 
@@ -22,7 +31,7 @@ Same toolchain as Lirih: Rust GNU target plus MinGW's `dlltool`
 ```
 cargo build --release
 cargo test                                      # unit + bridge tests
-cargo test live_clone -- --ignored --nocapture  # real clasp list/versions/clone into a temp folder
+cargo test live_clone -- --ignored --nocapture  # real clasp list/versions/pull + diff into a temp folder
 ```
 
 `dlltool` must be on PATH (it lives in `%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin`).

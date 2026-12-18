@@ -7,6 +7,7 @@ mod claspignore;
 mod clean;
 mod config;
 mod single_instance;
+mod sync;
 mod util;
 
 fn main() {
