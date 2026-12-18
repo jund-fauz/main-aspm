@@ -90,6 +90,12 @@ pengguna yang sudah ada.
 
 ## Packaging (MSIX untuk Microsoft Store)
 
+**WAJIB build MSIX setiap kali versi app di-bump** (setelah commit, sebelum lapor selesai):
+`package.ps1` lalu `package.ps1 -Sign -SkipBuild`, sehingga `dist\` berisi
+`ASPM_<versi>_x64.msix` (Store) **dan** `ASPM_<versi>_x64_test.msix` (uji lokal). `cargo build`
+/ `cargo test` saja tidak cukup: tanpa MSIX, user tidak bisa memasang versi baru. Sebutkan path
+kedua file itu di laporan. (`dist\` tidak di-commit.)
+
 ```
 # Upload ke Store (unsigned; Store yang menandatangani) -> dist\ASPM_<version>_x64.msix
 .\packaging\package.ps1
