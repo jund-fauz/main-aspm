@@ -3001,6 +3001,9 @@ impl AspmApp {
             if !r.has_base {
                 text.push_str(" No sync base yet: Pull or Push once to enable Merge, Stash and Discard.");
             }
+            if let Some(label) = &r.stash_label {
+                text.push_str(&format!(" Newest stash: {label}."));
+            }
             (text, self.muted_color())
         } else {
             (String::new(), self.muted_color())
@@ -3039,24 +3042,21 @@ impl AspmApp {
             ));
         }
 
-        let action = |label: &'static str, enabled: bool, op: SyncOp, tip: &'static str| -> View {
-            compact_btn(None, enabled && !busy, on_click(context, move || Msg::DiffOp(op.clone()))).content(label).tooltip(tip)
+        // No tooltips in this dialog: windows-reactor 0.100 fails with StructureUnsupported when a
+        // ContentDialog with tooltips re-renders, which closes the whole app (notes/gotchas.md).
+        let action = |label: &'static str, enabled: bool, op: SyncOp| -> View {
+            compact_btn(None, enabled && !busy, on_click(context, move || Msg::DiffOp(op.clone()))).content(label).into()
         };
-        let stash_tip = report
-            .and_then(|r| r.stash_label.clone())
-            .map(|l| format!("Newest stash: {l}"))
-            .unwrap_or_else(|| "No stash saved".into());
         rows.push(KeyedView::new(
             "actions",
             StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
                 compact_btn(None, !busy, on_click(context, || Msg::DiffRefresh)).content("Refresh"),
-                action("Merge", has_base && remote_changes, SyncOp::Merge, "Bring Google's changes into your local files (3-way merge)"),
-                action("Stash", has_base && local_changes, SyncOp::Stash, "Put local changes aside and go back to the last sync"),
+                action("Merge", has_base && remote_changes, SyncOp::Merge),
+                action("Stash", has_base && local_changes, SyncOp::Stash),
                 compact_btn(None, stash_count > 0 && !busy, on_click(context, || Msg::DiffOp(SyncOp::StashPop)))
-                    .content(if stash_count > 0 { format!("Stash Pop ({stash_count})") } else { "Stash Pop".into() })
-                    .tooltip(stash_tip),
-                action("Drop Stash", stash_count > 0, SyncOp::StashDrop, "Delete the newest stash"),
-                action("Discard", has_base && local_changes, SyncOp::Discard, "Restore changed files to the last sync (new files are kept)"),
+                    .content(if stash_count > 0 { format!("Stash Pop ({stash_count})") } else { "Stash Pop".into() }),
+                action("Drop Stash", stash_count > 0, SyncOp::StashDrop),
+                action("Discard", has_base && local_changes, SyncOp::Discard),
             )),
         ));
 
@@ -3066,16 +3066,15 @@ impl AspmApp {
                 .filter(|r| !r.files.is_empty())
                 .map(|r| r.files[d.selected.min(r.files.len() - 1)].path.clone())
                 .filter(|p| unresolved.contains(p));
-            let file_btn = |label: String, op: Option<SyncOp>, tip: String| -> View {
+            let file_btn = |label: String, op: Option<SyncOp>| -> View {
                 let enabled = op.is_some() && !busy;
                 compact_btn(None, enabled, on_click(context, move || match &op {
                     Some(op) => Msg::DiffOp(op.clone()),
                     None => Msg::DiffRefresh,
                 }))
                 .content(label)
-                .tooltip(tip)
+                .into()
             };
-            let pick_tip = "Select a conflicted file in the list first".to_string();
             rows.push(KeyedView::new(
                 "merge",
                 Border::new()
@@ -3087,9 +3086,18 @@ impl AspmApp {
                     .content(StackPanel::new().spacing(6.0).children((
                         TextBlock::new()
                             .text(format!(
-                                "Merge in progress: {} file(s) still in conflict: {}",
+                                "Merge in progress: {} file(s) still in conflict: {}\n{}",
                                 unresolved.len(),
-                                unresolved.join(", ")
+                                unresolved.join(", "),
+                                match &selected_path {
+                                    Some(p) => format!(
+                                        "Use Local / Use {theirs} keeps one whole version of {p}. \
+                                         Abort Merge puts every file back as it was before the merge."
+                                    ),
+                                    None => "Select a conflicted file to keep one whole version of it. \
+                                             Abort Merge puts every file back as it was before the merge."
+                                        .to_string(),
+                                }
                             ))
                             .font_size(12.0)
                             .text_wrapping(TextWrapping::Wrap),
@@ -3097,17 +3105,14 @@ impl AspmApp {
                             file_btn(
                                 "Use Local".into(),
                                 selected_path.clone().map(SyncOp::UseLocal),
-                                selected_path.as_ref().map_or(pick_tip.clone(), |p| format!("Keep your local version of {p} (drops {theirs}'s change)")),
                             ),
                             file_btn(
                                 format!("Use {theirs}"),
                                 selected_path.clone().map(SyncOp::UseRemote),
-                                selected_path.as_ref().map_or(pick_tip.clone(), |p| format!("Take {theirs}'s version of {p} (drops your change)")),
                             ),
                             file_btn(
                                 "Abort Merge".into(),
                                 Some(SyncOp::AbortMerge),
-                                "Put every file back as it was before the merge".into(),
                             ),
                         )),
                     ))),
