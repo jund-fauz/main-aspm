@@ -60,7 +60,7 @@ pub(crate) enum AppEvent {
     Log(String),
     Message(String, String),
     CloneFinished(String), // project path
-    Pushed { script_id: String, then_run: Option<PendingRun> },
+    Pushed { script_id: String, path: String, then_run: Option<PendingRun> },
     PushPrompt(PushJob, clasp::PushPrompt),
     Fetched { generation: u64, title: String, versions: clasp::Versions },
     Searched { generation: u64, result: Result<Vec<Script>, String> },
@@ -913,7 +913,10 @@ impl AspmApp {
                 }
                 self.broadcast_state();
             }
-            AppEvent::Pushed { script_id, then_run } => {
+            AppEvent::Pushed { script_id, path, then_run } => {
+                if let Some(bridge) = &self.bridge {
+                    bridge.broadcast_to_peers(&json!({"type": "sync_changed", "path": path}));
+                }
                 if let Some(run) = then_run {
                     if let Err((_, body)) =
                         self.dispatch_run(&run.project, &run.name, &run.file_hint, run.reload)
@@ -4093,7 +4096,11 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
                     n.log(format!("Could not save the sync base: {e}"));
                 }
             }
-            n.send(AppEvent::Pushed { script_id: job.script_id, then_run: job.then_run });
+            n.send(AppEvent::Pushed {
+                script_id: job.script_id,
+                path: job.path.to_string_lossy().into_owned(),
+                then_run: job.then_run,
+            });
         }
         None => n.log(format!("FAILED: {name} push failed. Check log above.")),
     }
