@@ -447,6 +447,21 @@ pub(crate) struct AspmApp {
     onboarding: Option<Onboarding>,
 }
 
+/// Absolute path of `aspm.ico` for the window icon: next to the exe (MSIX layout), else the source
+/// tree (`cargo run`). `None` if neither exists.
+fn window_icon_path() -> Option<&'static str> {
+    static PATH: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *PATH.get_or_init(|| {
+        let beside_exe = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("aspm.ico")));
+        let source = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/aspm.ico"));
+        beside_exe
+            .into_iter()
+            .chain([source])
+            .find(|path| path.is_file())
+            .map(|path| &*Box::leak(path.to_string_lossy().into_owned().into_boxed_str()))
+    })
+}
+
 impl Component for AspmApp {
     type Input = ();
     type Message = Msg;
@@ -838,8 +853,14 @@ impl Component for AspmApp {
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
         context.window_title(single_instance::WINDOW_TITLE);
+        let visuals = WindowVisuals::new();
+        // WinUI 3 does not take the title bar / taskbar icon from the exe's icon resource
+        let visuals = match window_icon_path() {
+            Some(path) => visuals.icon(path),
+            None => visuals,
+        };
         context.window_visuals(
-            WindowVisuals::new()
+            visuals
                 .backdrop(WindowBackdrop::Mica)
                 .theme(WindowTheme::System)
                 .client_size(980.0, 680.0)

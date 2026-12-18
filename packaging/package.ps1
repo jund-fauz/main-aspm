@@ -75,6 +75,8 @@ if (-not (Test-Path (Join-Path $Assets "Square44x44Logo.scale-100.png"))) { & (J
 if (Test-Path $Layout) { Remove-Item $Layout -Recurse -Force }
 New-Item -ItemType Directory -Force (Join-Path $Layout "Assets") | Out-Null
 Copy-Item (Join-Path $Root "target\release\aspm.exe") $Layout
+# WinUI 3 windows need the icon as a file (AppWindow.SetIcon), not the exe resource
+Copy-Item (Join-Path $Root "aspm.ico") $Layout
 Copy-Item (Join-Path $Assets "*.png") (Join-Path $Layout "Assets")
 $manifest = Get-Content (Join-Path $PSScriptRoot "AppxManifest.template.xml") -Raw -Encoding UTF8
 $manifest = $manifest.Replace("{IDENTITY_NAME}", $IdentityName).Replace("{PUBLISHER}", [Security.SecurityElement]::Escape($Publisher)).
