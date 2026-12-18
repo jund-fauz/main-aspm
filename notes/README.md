@@ -1,0 +1,31 @@
+# Catatan ASPM
+
+Keputusan, catatan kerja, dan rancangan untuk semua bagian ASPM: app desktop (repo ini),
+plugin WebStorm (`webstorm-plugin-aspm`), ekstensi Chrome (`chrome-extension-module-aspm`), dan
+server riwayat yang direncanakan. Formatnya meniru `seamlink/notes/`.
+
+## Struktur
+
+| Folder / file | Isi | Nama file |
+| --- | --- | --- |
+| `decisions/` | Keputusan desain: konteks, pilihan yang diambil, alasan, dan alternatif yang ditolak. Isinya tidak diedit ulang. Kalau keputusan berubah, buat file baru yang menggantikan yang lama, lalu ubah status yang lama di tabel di bawah. | `NNNN-judul-singkat.md` |
+| `journal/` | Catatan kerja per hari: apa yang dikerjakan, masalah yang ditemui, dan langkah berikutnya. | `YYYY-MM-DD.md` |
+| `briefs/` | Rancangan kerja yang lebih panjang (alur, API, urutan pengerjaan) untuk fitur yang belum atau sedang dibuat. | `judul-singkat.md` |
+| `compatibility.md` | Handshake versi app ↔ plugin ↔ ekstensi, checklist fitur lintas sisi, versi publik vs privat. | – |
+
+Jebakan khusus repo ini dicatat di `AGENTS.md` (bagian Konvensi) atau di sini; jebakan yang berlaku
+untuk semua repo di `internal-tools/notes/gotchas.md`.
+
+## Daftar keputusan
+
+| No | Judul | Status |
+| --- | --- | --- |
+| [0001](decisions/0001-server-riwayat-satu-pintu.md) | Server riwayat dan blame: satu pintu, satu akun Google utama, login tim hanya untuk identitas | Diterima, belum dikerjakan |
+| [0002](decisions/0002-author-edit-di-editor-google.md) | Author untuk edit langsung di editor Google dipilih manual, per commit | Diterima, belum dikerjakan |
+| [0003](decisions/0003-blame-di-webstorm.md) | Blame hanya di WebStorm, username dari email, ID akun Google sebagai kunci | Diterima, belum dikerjakan |
+| [0004](decisions/0004-run-lewat-server-ditunda.md) | Run function lewat server (`scripts.run`) ditunda | Ditunda |
+| [0005](decisions/0005-stack-dan-letak-server.md) | Stack server (Hono atau Elysia) dan letak repo-nya | Usulan, menunggu keputusan |
+
+## Rancangan (briefs)
+
+- [server-riwayat](briefs/server-riwayat.md): server riwayat/blame di Cloudflare Workers, alur Push satu pintu, deteksi edit di editor Google, blame di WebStorm; belum dimulai
