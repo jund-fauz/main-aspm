@@ -3,9 +3,18 @@
 //! The three ship separately, so any of them can be older than the others. Each side says which
 //! version it is when it connects, and each warns when the other side (or itself) must be updated
 //! for a feature. See `notes/compatibility.md` for the checklist when adding a feature.
+//!
+//! Every side has two versions. The private (build) version is bumped on every change and is what
+//! the sides compare. The public version is the one the store shows: it only moves when a build is
+//! uploaded, so it never skips numbers. Only store builds carry one, and a warning about a store
+//! build names public versions, so the user sees a number the store actually offers.
 
-/// This app's version.
+/// This app's private (build) version.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// This app's public version, set only in the Microsoft Store build (`packaging/package.ps1`
+/// passes `PUBLIC_VERSION` in ASPM_PUBLIC_VERSION). None in local and test builds.
+pub const APP_PUBLIC_VERSION: Option<&str> = option_env!("ASPM_PUBLIC_VERSION");
 
 /// What this app offers to IDE plugins, sent in the `state` payload as `features`. A plugin
 /// disables a button whose feature isn't listed and asks the user to update the app.
@@ -24,11 +33,62 @@ pub const APP_FEATURES: &[&str] = &[
 /// Plugins before 1.8.0 don't send their version at all, so a missing version counts as older.
 pub const MIN_PLUGIN_VERSION: &str = "1.9.0";
 
+/// The first JetBrains Marketplace release that contains `MIN_PLUGIN_VERSION` (named in warnings
+/// to Marketplace users). None until such a release is planned.
+pub const MIN_PLUGIN_PUBLIC_VERSION: Option<&str> = Some("1.5.0");
+
 /// Oldest Chrome extension that understands every message this app sends (run, refresh, stop).
 pub const MIN_EXTENSION_VERSION: &str = "1.2.0";
 
-/// Header a plugin sends its version in, next to `x-aspm-client`.
+/// The first Chrome Web Store release that contains `MIN_EXTENSION_VERSION`. None until the
+/// extension's store version is known.
+pub const MIN_EXTENSION_PUBLIC_VERSION: Option<&str> = None;
+
+/// Header a plugin sends its private version in, next to `x-aspm-client`.
 pub const CLIENT_VERSION_HEADER: &str = "x-aspm-client-version";
+
+/// Header a Marketplace build of the plugin sends its public version in.
+pub const CLIENT_PUBLIC_VERSION_HEADER: &str = "x-aspm-client-public-version";
+
+/// What a plugin or extension says about itself: its private version (None: too old to say) and,
+/// for a store build, its public version.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClientVersion {
+    pub build: Option<String>,
+    pub public: Option<String>,
+}
+
+impl ClientVersion {
+    pub fn new(build: Option<&str>, public: Option<&str>) -> Self {
+        let clean = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+        Self { build: clean(build), public: clean(public) }
+    }
+
+    /// True when older than `min` (always by private version; a missing one counts as older).
+    pub fn is_older(&self, min: &str) -> bool {
+        is_older(self.build.as_deref(), min)
+    }
+
+    /// (installed, minimum) as the user should read them. A store build is named by public
+    /// versions; a local build by private ones. A store build whose public minimum isn't known yet
+    /// is told to get the latest release.
+    fn describe(&self, min: &str, min_public: Option<&str>, unknown: &str) -> (String, String) {
+        match &self.public {
+            Some(public) => (
+                format!("v{public}"),
+                min_public.map_or("the latest release".to_string(), |m| format!("v{m}")),
+            ),
+            None => (
+                self.build.as_ref().map_or(unknown.to_string(), |b| format!("v{b}")),
+                // An old client that can't say what it is most likely came from the store
+                match (&self.build, min_public) {
+                    (None, Some(m)) => format!("v{m}"),
+                    _ => format!("v{min}"),
+                },
+            ),
+        }
+    }
+}
 
 /// "1.10.2" -> [1, 10, 2]; anything after a non-digit in a part is ignored ("2.0-beta" -> [2, 0]).
 fn parts(version: &str) -> Vec<u64> {
@@ -53,22 +113,22 @@ pub fn is_older(version: Option<&str>, min: &str) -> bool {
 }
 
 /// The update warning for a connected plugin, if it is too old.
-pub fn plugin_warning(version: Option<&str>) -> Option<String> {
-    is_older(version, MIN_PLUGIN_VERSION).then(|| {
-        let have = version.map_or("older than 1.8.0".to_string(), |v| format!("v{v}"));
+pub fn plugin_warning(version: &ClientVersion) -> Option<String> {
+    version.is_older(MIN_PLUGIN_VERSION).then(|| {
+        let (have, min) = version.describe(MIN_PLUGIN_VERSION, MIN_PLUGIN_PUBLIC_VERSION, "an older version");
         format!(
-            "The ASPM WebStorm plugin ({have}) is older than this app needs (v{MIN_PLUGIN_VERSION}). \
+            "The ASPM WebStorm plugin ({have}) is older than this app needs ({min}). \
              Update it in WebStorm (Settings > Plugins) to use Pull, Diff, Merge, the merge tool and Stash there."
         )
     })
 }
 
 /// The update warning for a connected Chrome extension, if it is too old.
-pub fn extension_warning(version: Option<&str>) -> Option<String> {
-    is_older(version, MIN_EXTENSION_VERSION).then(|| {
-        let have = version.map_or("unknown version".to_string(), |v| format!("v{v}"));
+pub fn extension_warning(version: &ClientVersion) -> Option<String> {
+    version.is_older(MIN_EXTENSION_VERSION).then(|| {
+        let (have, min) = version.describe(MIN_EXTENSION_VERSION, MIN_EXTENSION_PUBLIC_VERSION, "unknown version");
         format!(
-            "The ASPM Bridge Chrome extension ({have}) is older than this app needs (v{MIN_EXTENSION_VERSION}). \
+            "The ASPM Bridge Chrome extension ({have}) is older than this app needs ({min}). \
              Update it in chrome://extensions so Run and Stop work."
         )
     })
@@ -90,13 +150,35 @@ mod tests {
         assert!(is_older(Some(" "), "0.0.1"));
     }
 
+    fn v(build: Option<&str>, public: Option<&str>) -> ClientVersion {
+        ClientVersion::new(build, public)
+    }
+
     #[test]
     fn warnings_only_for_old_clients() {
-        assert!(plugin_warning(Some(MIN_PLUGIN_VERSION)).is_none());
-        assert!(plugin_warning(None).unwrap().contains("older than 1.8.0"));
-        assert!(plugin_warning(Some("1.8.0")).unwrap().contains("v1.8.0"));
-        assert!(extension_warning(Some("1.3.0")).is_none());
-        assert!(extension_warning(Some("1.1.3")).is_some());
+        assert!(plugin_warning(&v(Some(MIN_PLUGIN_VERSION), None)).is_none());
+        assert!(plugin_warning(&v(None, None)).unwrap().contains("(an older version)"));
+        assert!(plugin_warning(&v(Some("1.8.0"), None)).unwrap().contains("v1.8.0"));
+        assert!(extension_warning(&v(Some("1.3.0"), None)).is_none());
+        assert!(extension_warning(&v(Some("1.1.3"), None)).is_some());
         assert!(!is_older(Some(APP_VERSION), "2.9.0"), "merge_tool needs app 2.9.0");
+    }
+
+    #[test]
+    fn store_builds_are_told_public_versions() {
+        // Compared by private version, named by public version
+        let old = plugin_warning(&v(Some("1.8.1"), Some("1.4.0"))).unwrap();
+        assert!(old.contains("(v1.4.0)") && old.contains("(v1.5.0)"), "{old}");
+        assert!(plugin_warning(&v(Some(MIN_PLUGIN_VERSION), Some("1.5.0"))).is_none());
+        // Local builds keep private versions
+        let local = plugin_warning(&v(Some("1.8.1"), None)).unwrap();
+        assert!(local.contains("(v1.8.1)") && local.contains(&format!("(v{MIN_PLUGIN_VERSION})")), "{local}");
+        // Clients too old to report a version: most likely from the store
+        assert!(plugin_warning(&v(None, None)).unwrap().contains("(v1.5.0)"));
+        // No public minimum known yet
+        let ext = extension_warning(&v(Some("1.1.0"), Some("1.0.0"))).unwrap();
+        assert!(ext.contains("(v1.0.0)") && ext.contains("(the latest release)"), "{ext}");
+        // Blank strings are no version
+        assert_eq!(ClientVersion::new(Some(" "), Some("")), ClientVersion::default());
     }
 }

@@ -1,15 +1,19 @@
 # Builds ASPM and packs it into an MSIX (same flow as Lirih).
 #
-#   Store upload (unsigned; the Store signs it) -> dist\ASPM_<version>_x64.msix
+# Two versions (see notes/compatibility.md):
+#   private = Cargo.toml version, bumped on every change
+#   public  = PUBLIC_VERSION, what the Store shows; bumped only for a Store upload
+#
+#   Store upload (unsigned; the Store signs it; public version) -> dist\ASPM_<public>_x64.msix
 #     .\packaging\package.ps1
 #     (identity defaults below come from Partner Center > ASPM > Product identity)
 #
-#   Local test install (self-signed):
+#   Local test install (self-signed; private version) -> dist\ASPM_<private>_x64_test.msix
 #     .\packaging\package.ps1 -Sign
 #     then once, as admin: Import-Certificate -FilePath dist\ASPMTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
-#     and double-click dist\ASPM_<version>_x64_test.msix
 #
-#   -SkipBuild   reuse target\release\aspm.exe
+#   The two builds differ (the Store build carries its public version), so each one compiles.
+#   -SkipBuild   reuse target\release\aspm.exe; refused if it was built for the other kind
 param(
     [string]$IdentityName = "JundFauz.ASPM",
     # Store identity from Partner Center > ASPM > Product identity
@@ -25,12 +29,15 @@ $Dist = Join-Path $Root "dist"
 $Layout = Join-Path $Dist "layout"
 $Tools = Join-Path $Root ".tools"
 
-# --- version from Cargo.toml (MSIX needs 4 parts) ---
-if (-not $Version) {
-    $m = Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"' | Select-Object -First 1
-    $Version = "{0}.{1}.{2}.0" -f $m.Matches[0].Groups[1].Value, $m.Matches[0].Groups[2].Value, $m.Matches[0].Groups[3].Value
-}
-Write-Host "ASPM $Version  ($IdentityName / $Publisher)"
+# --- versions (MSIX needs 4 parts): private from Cargo.toml, public from PUBLIC_VERSION ---
+$m = Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
+$PrivateVersion = $m.Matches[0].Groups[1].Value
+$PublicVersion = (Get-Content (Join-Path $Root "PUBLIC_VERSION") -Raw).Trim()
+if ($PublicVersion -notmatch '^\d+\.\d+\.\d+$') { throw "PUBLIC_VERSION must hold x.y.z, got '$PublicVersion'" }
+# The Store build carries its public version; the test build is a plain local build
+$BuiltFor = if ($Sign) { "" } else { $PublicVersion }
+if (-not $Version) { $Version = "$(if ($Sign) { $PrivateVersion } else { $PublicVersion }).0" }
+Write-Host "ASPM $Version  (private $PrivateVersion, public $PublicVersion; $IdentityName / $Publisher)"
 
 # --- Windows SDK build tools (makeappx, makepri, signtool) from NuGet ---
 function Get-SdkBin {
@@ -53,18 +60,30 @@ $MakeAppx = Join-Path $Sdk "makeappx.exe"
 $MakePri = Join-Path $Sdk "makepri.exe"
 $SignTool = Join-Path $Sdk "signtool.exe"
 
+# What the last build here was made for: the public version (Store) or empty (test build)
+$BuiltForFile = Join-Path $Root "target\release\aspm.public-version"
+
 # --- build (GNU toolchain from rust-toolchain.toml; needs MinGW's dlltool) ---
 if (-not $SkipBuild) {
     $mingw = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter dlltool.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($mingw) { $env:Path = "$($mingw.DirectoryName);$env:Path" }
     $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
     Push-Location $Root
+    # src/compat.rs reads it with option_env!, and cargo rebuilds when it changes
+    if ($BuiltFor) { $env:ASPM_PUBLIC_VERSION = $BuiltFor } else { Remove-Item Env:ASPM_PUBLIC_VERSION -ErrorAction SilentlyContinue }
     # cargo logs progress on stderr; PowerShell 5.1 would treat that as an error under "Stop"
     $ErrorActionPreference = "Continue"
     cmd /c "cargo build --release 2>&1" | ForEach-Object { "$_" } | Select-Object -Last 3
     $ErrorActionPreference = "Stop"
+    Remove-Item Env:ASPM_PUBLIC_VERSION -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
     Pop-Location
+    [IO.File]::WriteAllText($BuiltForFile, $BuiltFor)
+} else {
+    $was = if (Test-Path $BuiltForFile) { "$(Get-Content $BuiltForFile -Raw)".Trim() } else { $null }
+    if ($was -ne $BuiltFor) {
+        throw "target\release\aspm.exe was not built for this package ($(if ($Sign) { 'test' } else { 'Store' })); run without -SkipBuild"
+    }
 }
 
 # --- assets (regenerate if missing) ---

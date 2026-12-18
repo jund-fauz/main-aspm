@@ -6,19 +6,40 @@ app baru dengan plugin lama, atau sebaliknya. Karena itu setiap sisi **wajib** m
 kalau sisi lain (atau dirinya sendiri) perlu di-update untuk suatu fitur. Jangan sampai fitur
 gagal diam-diam atau hanya muncul "Unknown command."
 
-## Handshake (mulai app 2.8.0, plugin 1.8.0, ekstensi 1.4.0)
+## Versi private dan versi publik
+
+Tiap sisi punya dua versi:
+
+| | Private (build) | Publik (store) |
+|---|---|---|
+| App | `Cargo.toml` | `PUBLIC_VERSION` → Microsoft Store |
+| Plugin | `plugin.xml` `<version>` | `PUBLIC_VERSION` → JetBrains Marketplace |
+| Ekstensi | `manifest.json` `version` | `PUBLIC_VERSION` → Chrome Web Store |
+
+- **Private** naik di setiap perubahan dan menjadi patokan **perbandingan** versi.
+- **Publik** hanya naik saat upload ke store, jadi angka di store tidak lompat. `PUBLIC_VERSION`
+  berisi versi untuk upload berikutnya. Hanya build store yang membawanya: build script menulisnya
+  ke versi package (MSIX Identity, `plugin.xml`, `manifest.json`) dan ke konstanta yang dikirim
+  saat handshake. Versi private tetap ikut terkirim.
+- **Pesan peringatan** menyebut versi publik untuk sisi yang berasal dari store (versi terpasang
+  dan versi minimum), dan versi private untuk build lokal/test. Karena itu setiap syarat minimum
+  disimpan berpasangan: versi private + rilis publik pertama yang memuatnya. Kalau rilis publik
+  itu belum diketahui (`null`), pesannya meminta "the latest release".
+
+## Handshake (mulai app 2.8.0, plugin 1.8.0, ekstensi 1.4.0; versi publik mulai app 2.10.0, plugin 1.10.0, ekstensi 1.5.0)
 
 | Arah | Bagaimana |
 |---|---|
-| Plugin → app | Header `X-ASPM-Client-Version: <versi plugin>` saat connect WebSocket. |
-| App → plugin | Payload `state` berisi `appVersion`, `features` (daftar fitur) dan `minPluginVersion`. |
-| Ekstensi → app | `{"type":"hello","version":...}` (sudah ada sejak 1.1.0). |
-| App → ekstensi | Balasan `{"type":"welcome","appVersion":...,"minExtensionVersion":...}`. |
+| Plugin → app | Header `X-ASPM-Client-Version: <private>` dan, di build Marketplace, `X-ASPM-Client-Public-Version: <publik>` saat connect WebSocket. |
+| App → plugin | Payload `state` berisi `appVersion`, `appPublicVersion` (null kecuali build Store), `features` (daftar fitur), `minPluginVersion` dan `minPluginPublicVersion`. |
+| Ekstensi → app | `{"type":"hello","version":<private>,"publicVersion":<publik atau null>}` (`version` sejak 1.1.0). |
+| App → ekstensi | Balasan `{"type":"welcome","appVersion":...,"appPublicVersion":...,"minExtensionVersion":...,"minExtensionPublicVersion":...}`. |
 
-Sumber kebenaran:
-- App: `src/compat.rs` (`APP_FEATURES`, `MIN_PLUGIN_VERSION`, `MIN_EXTENSION_VERSION`).
-- Plugin: `AspmCompat.java` (`MIN_APP_VERSION`, konstanta nama fitur, `sinceApp()`).
-- Ekstensi: `MIN_APP_VERSION` di `background.js`.
+Sumber kebenaran (tiap minimum punya pasangan publik):
+- App: `src/compat.rs` (`APP_FEATURES`, `MIN_PLUGIN_VERSION`/`MIN_PLUGIN_PUBLIC_VERSION`,
+  `MIN_EXTENSION_VERSION`/`MIN_EXTENSION_PUBLIC_VERSION`).
+- Plugin: `AspmCompat.java` (`MIN_APP`, konstanta nama fitur, `sinceApp()`).
+- Ekstensi: `MIN_APP` di `background.js`.
 
 Yang dilihat user:
 - **App**: plugin/ekstensi terlalu tua → baris `WARNING:` di log + dialog sekali per jalan;
@@ -30,25 +51,44 @@ Yang dilihat user:
 - **Ekstensi**: badge `!` oranye + kotak peringatan di popup.
 
 Versi tanpa angka (klien lama yang tidak mengirim versi) dihitung **lebih tua** dari minimum.
+Klien seperti itu kemungkinan besar berasal dari store, jadi pesannya menyebut minimum publik.
 
 ## Checklist saat menambah fitur yang melibatkan lebih dari satu sisi
 
 1. **App menambah perintah/pesan baru untuk plugin** (mis. `diff`):
    - Tambah nama fitur ke `APP_FEATURES` di `src/compat.rs` (beri komentar versi app-nya).
-   - Di plugin: tambah konstanta di `AspmCompat`, isi `sinceApp()` dengan versi app pertama,
-     nonaktifkan tombol/action dengan `AspmCompat.missingFeatureMessage(...)`.
-2. **Plugin butuh perilaku app yang baru** (bukan sekadar fitur opsional): naikkan
-   `MIN_APP_VERSION` di `AspmCompat.java`.
+   - Di plugin: tambah konstanta di `AspmCompat`, isi `sinceApp()` dengan versi app pertama
+     (pasangan private + publik), nonaktifkan tombol/action dengan
+     `AspmCompat.missingFeatureMessage(...)`.
+2. **Plugin butuh perilaku app yang baru** (bukan sekadar fitur opsional): naikkan `MIN_APP`
+   di `AspmCompat.java`.
 3. **App butuh plugin baru** (mis. protokol berubah, atau fitur besar yang ingin dipakai user
    dari IDE): naikkan `MIN_PLUGIN_VERSION` di `src/compat.rs` **ke versi plugin yang sudah
    dirilis bersama fitur itu**.
 4. **App mengirim pesan baru ke ekstensi** (mis. `stop`): naikkan `MIN_EXTENSION_VERSION`.
-   Kalau ekstensi butuh app baru: naikkan `MIN_APP_VERSION` di `background.js`.
-5. Pesan peringatan harus menyebut **apa** yang perlu di-update, **versi minimum**, dan **cara**
+   Kalau ekstensi butuh app baru: naikkan `MIN_APP` di `background.js`.
+5. **Setiap minimum yang dinaikkan wajib diberi pasangan publik**: rilis publik pertama sisi itu
+   yang memuat versi private tersebut. Kalau belum dirilis, isi dengan `PUBLIC_VERSION` sisi itu
+   (rilis publik berikutnya), dan pastikan rilis itu memang membawa fitur tersebut. `null` hanya
+   kalau versi store-nya belum diketahui sama sekali.
+6. Pesan peringatan harus menyebut **apa** yang perlu di-update, **versi minimum**, dan **cara**
    update (Microsoft Store / Settings > Plugins / chrome://extensions).
-6. Perintah baru dari plugin ke app tetap diberi fallback bila memungkinkan (contoh: `pull`
+7. Perintah baru dari plugin ke app tetap diberi fallback bila memungkinkan (contoh: `pull`
    jatuh ke `clone` kalau app menjawab "Unknown command.").
-7. Bump versi semua repo yang berubah (SemVer), lalu perbarui tabel di bawah.
+8. Bump versi private semua repo yang berubah (SemVer), lalu perbarui tabel di bawah.
+
+## Rilis publik
+
+Isi saat user mengonfirmasi upload ke store. Setelah itu, naikkan `PUBLIC_VERSION` sisi itu untuk
+rilis berikutnya, lalu periksa pasangan publik di semua minimum (langkah 5 di atas).
+
+| Sisi | Publik | Private | Catatan |
+|---|---|---|---|
+| App (Microsoft Store) | 2.3.0 | 2.3.0 | Sebelum ada pemisahan versi |
+| Plugin (JetBrains Marketplace) | 1.4.0 | 1.4.0 | Sebelum ada pemisahan versi |
+| Ekstensi (Chrome Web Store) | ? | ? | Belum disetujui; versi yang di-submit belum diketahui |
+
+Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.4.0, plugin 1.5.0, ekstensi belum diisi.
 
 ## Riwayat fitur lintas sisi
 
@@ -58,4 +98,5 @@ Versi tanpa angka (klien lama yang tidak mengirim versi) dihitung **lebih tua** 
 | Stop function | 2.4.0 | 1.5.0 | 1.2.0 |
 | Pull / Diff / Merge / Stash / Discard, prompt sync | 2.7.0 | 1.7.0 | – |
 | Handshake versi (peringatan update) | 2.8.0 | 1.8.0 | 1.4.0 |
+| Versi publik di handshake (`*PublicVersion`) | 2.10.0 | 1.10.0 | 1.5.0 |
 | Merge tool 3 panel, Abort Merge, Use Local / Use Google (`merge_tool`) | 2.9.0 | 1.9.0 | – |
