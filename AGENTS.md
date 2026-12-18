@@ -63,6 +63,9 @@ cargo test live_clone -- --ignored --nocapture  # real clasp list/versions/clone
   npm i -g @google/clasp
   clasp login
   ```
+  Saat start, ASPM mengecek clasp (`clasp::check_setup`). Kalau belum ada, dialog onboarding
+  menawarkan install (`npm install -g @google/clasp`, atau `bun add -g` kalau npm tidak ada) lalu
+  `clasp login`. PATH dibaca ulang dari registry, jadi Node.js yang baru dipasang terdeteksi tanpa restart.
 - Fitur **Run** butuh ASPM Bridge extension terpasang di Chrome.
 
 ## Config & State
