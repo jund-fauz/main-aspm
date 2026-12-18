@@ -37,11 +37,13 @@ struct Client {
     script_ids: HashSet<String>, // Apps Script projects open in this Chrome's tabs
     last_focus: f64,             // when one of this Chrome's windows was last focused (ms)
     connected_at: Instant,
+    version: Option<String>, // extension version from its "hello"
 }
 
 struct Peer {
     id: u64,
     outbox: Sender<String>,
+    version: Option<String>, // plugin version from the x-aspm-client-version header
 }
 
 #[derive(Clone)]
@@ -108,6 +110,16 @@ impl Bridge {
         clients.iter().find(|c| c.id == client_id).is_some_and(|c| c.outbox.send(msg.to_string()).is_ok())
     }
 
+    /// The version a connected IDE plugin reported (None: too old to report one).
+    pub fn peer_version(&self, peer_id: u64) -> Option<String> {
+        self.peers.lock().unwrap().iter().find(|p| p.id == peer_id).and_then(|p| p.version.clone())
+    }
+
+    /// Versions of the connected Chrome extensions (None until their "hello" arrives, or too old).
+    pub fn client_versions(&self) -> Vec<(u64, Option<String>)> {
+        self.clients.lock().unwrap().iter().map(|c| (c.id, c.version.clone())).collect()
+    }
+
     fn client_ids(&self) -> Vec<u64> {
         self.clients.lock().unwrap().iter().map(|c| c.id).collect()
     }
@@ -130,6 +142,8 @@ impl Bridge {
         // Accept Chrome extensions (Origin: chrome-extension://...) or local IDE plugins (no Origin + X-ASPM-Client).
         let is_peer = Arc::new(AtomicBool::new(false));
         let is_peer_cb = is_peer.clone();
+        let peer_version = Arc::new(Mutex::new(None::<String>));
+        let peer_version_cb = peer_version.clone();
         let check_origin = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
             let origin = req.headers().get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
             if origin.starts_with("chrome-extension://") {
@@ -138,6 +152,12 @@ impl Bridge {
                 && req.headers().get(IDE_CLIENT_HEADER).and_then(|v| v.to_str().ok()) == Some(IDE_CLIENT_VALUE)
             {
                 is_peer_cb.store(true, Ordering::Relaxed);
+                *peer_version_cb.lock().unwrap() = req
+                    .headers()
+                    .get(crate::compat::CLIENT_VERSION_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
                 Ok(resp)
             } else {
                 let mut err = ErrorResponse::new(Some("Forbidden".into()));
@@ -151,7 +171,8 @@ impl Bridge {
         }
 
         if is_peer.load(Ordering::Relaxed) {
-            self.serve_peer(&mut ws, id, &events, &*wake);
+            let version = peer_version.lock().unwrap().take();
+            self.serve_peer(&mut ws, id, version, &events, &*wake);
             return;
         }
 
@@ -162,6 +183,7 @@ impl Bridge {
             script_ids: HashSet::new(),
             last_focus: 0.0,
             connected_at: Instant::now(),
+            version: None,
         });
         let _ = events.send(BridgeEvent::Clients(self.client_ids()));
         wake();
@@ -195,11 +217,12 @@ impl Bridge {
         &self,
         ws: &mut WebSocket<TcpStream>,
         peer_id: u64,
+        version: Option<String>,
         events: &Sender<BridgeEvent>,
         wake: &(dyn Fn() + Send + Sync),
     ) {
         let (outbox, inbox) = mpsc::channel();
-        self.peers.lock().unwrap().push(Peer { id: peer_id, outbox });
+        self.peers.lock().unwrap().push(Peer { id: peer_id, outbox, version });
         let _ = events.send(BridgeEvent::PeerConnected(peer_id));
         wake();
 
@@ -307,12 +330,25 @@ impl Bridge {
         let Some(client) = clients.iter_mut().find(|c| c.id == id) else { return false };
         match msg["type"].as_str().unwrap_or("") {
             "hello" | "tabs" => {
+                let hello = msg["type"] == "hello";
+                if hello {
+                    client.version = msg["version"].as_str().map(String::from);
+                    // Lets the extension warn when the app is too old for it, or it for the app
+                    let _ = client.outbox.send(
+                        json!({
+                            "type": "welcome",
+                            "appVersion": crate::compat::APP_VERSION,
+                            "minExtensionVersion": crate::compat::MIN_EXTENSION_VERSION,
+                        })
+                        .to_string(),
+                    );
+                }
                 client.script_ids = msg["scriptIds"]
                     .as_array()
                     .map(|ids| ids.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                     .unwrap_or_default();
                 client.last_focus = client.last_focus.max(msg["focusedAt"].as_f64().unwrap_or(0.0));
-                false
+                hello // the UI checks the version
             }
             "focus" => {
                 client.last_focus = msg["at"].as_f64().unwrap_or(0.0);
@@ -389,7 +425,7 @@ mod tests {
 
         let mut a = connect(port, Some("chrome-extension://aaa")).unwrap();
         let mut b = connect(port, Some("chrome-extension://bbb")).unwrap();
-        send(&mut a, json!({"type": "hello", "scriptIds": ["S1"], "focusedAt": 1000}));
+        send(&mut a, json!({"type": "hello", "version": "1.3.0", "scriptIds": ["S1"], "focusedAt": 1000}));
         send(&mut b, json!({"type": "hello", "scriptIds": [], "focusedAt": 5000}));
         thread::sleep(Duration::from_millis(300));
 
@@ -411,12 +447,21 @@ mod tests {
         send(&mut a, json!({"type": "result", "id": "x", "logs": ["y".repeat(70_000)]}));
         thread::sleep(Duration::from_millis(300));
         let forwarded: Vec<Value> = rx.try_iter().filter_map(|e| if let BridgeEvent::Message(m) = e { Some(m) } else { None }).collect();
-        assert_eq!(forwarded.len(), 1);
-        assert_eq!(forwarded[0]["logs"][0].as_str().unwrap().len(), 70_000);
+        // ("hello" is forwarded too, so the app can check the extension's version)
+        let results: Vec<&Value> = forwarded.iter().filter(|m| m["type"] != "hello").collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["logs"][0].as_str().unwrap().len(), 70_000);
+        let mut versions: Vec<Option<String>> = bridge.client_versions().into_iter().map(|(_, v)| v).collect();
+        versions.sort();
+        assert_eq!(versions, [None, Some("1.3.0".to_string())]);
 
         // App -> extension
         assert!(bridge.pick("S1").unwrap().send(&json!({"type": "run", "id": "r1", "functionName": "é".repeat(100)})));
         a.get_mut().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // The app answered "hello" with its version first
+        let welcome: Value = serde_json::from_str(a.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(welcome["type"], "welcome");
+        assert_eq!(welcome["appVersion"], crate::compat::APP_VERSION);
         let got: Value = serde_json::from_str(a.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(got["id"], "r1");
         assert_eq!(got["functionName"].as_str().unwrap().chars().count(), 100);
@@ -427,7 +472,7 @@ mod tests {
         for ws in [&mut a, &mut b] {
             let got: Value = loop {
                 let v: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-                if v["type"] != "ping" {
+                if v["type"] != "ping" && v["type"] != "welcome" {
                     break v;
                 }
             };
@@ -444,6 +489,7 @@ mod tests {
         // IDE peer: connects with X-ASPM-Client header, emits PeerConnected & PeerCommand, receives send_to_peer
         let mut req = format!("ws://127.0.0.1:{port}").into_client_request().unwrap();
         req.headers_mut().insert(IDE_CLIENT_HEADER, IDE_CLIENT_VALUE.parse().unwrap());
+        req.headers_mut().insert(crate::compat::CLIENT_VERSION_HEADER, "1.8.0".parse().unwrap());
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (mut peer, _) = tungstenite::client(req, stream).unwrap();
         peer.get_mut().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -453,6 +499,7 @@ mod tests {
             .try_iter()
             .find_map(|e| if let BridgeEvent::PeerConnected(pid) = e { Some(pid) } else { None })
             .expect("PeerConnected event");
+        assert_eq!(bridge.peer_version(peer_id).as_deref(), Some("1.8.0"));
 
         send(&mut peer, json!({"cmd": "ping"}));
         let pong: Value = serde_json::from_str(peer.read().unwrap().to_text().unwrap()).unwrap();

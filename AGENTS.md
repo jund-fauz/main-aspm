@@ -110,6 +110,8 @@ dengan `packaging\make-icons.ps1`.
 
 ## Konvensi & Catatan Penting
 
+- **Kompatibilitas versi app ↔ plugin ↔ ekstensi**: baca `notes/compatibility.md` sebelum menambah fitur yang melibatkan plugin WebStorm atau ekstensi Chrome. Fitur baru wajib memperingatkan user kalau sisi lain perlu di-update (`src/compat.rs`).
+
 - **Jangan sentuh `target/`, `dist/`, `.tools/`, dan `__pycache__/`** — hasil build
   dan tooling yang diunduh.
 - Saat menambah/mengubah fitur, **bump version di `Cargo.toml`** dan update
