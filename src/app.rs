@@ -163,8 +163,9 @@ struct SettingsDialog {
 /// First-run steps that get clasp installed and logged in.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Onboarding {
-    NeedNode,
+    NeedRuntime, // neither Node.js nor Bun
     Checking,
+    InstallingRuntime(clasp::Runtime),
     NeedClasp(&'static str), // install command
     Installing(&'static str),
     NeedLogin,
@@ -248,7 +249,8 @@ pub(crate) enum Msg {
 
     // Onboarding (clasp setup)
     OnboardingClosed(ContentDialogResult),
-    OnboardingOpenNode,
+    OnboardingOpenUrl(&'static str),
+    OnboardingRecheck,
 }
 
 pub(crate) struct AspmApp {
@@ -622,9 +624,10 @@ impl Component for AspmApp {
                 self.messages.pop_front();
             }
             Msg::OnboardingClosed(result) => {
-                self.resolve_onboarding(result == ContentDialogResult::Primary)
+                self.resolve_onboarding(result)
             }
-            Msg::OnboardingOpenNode => open_url(clasp::NODE_DOWNLOAD_URL),
+            Msg::OnboardingOpenUrl(url) => open_url(url),
+            Msg::OnboardingRecheck => self.recheck_setup(),
         }
     }
 
@@ -751,7 +754,7 @@ impl AspmApp {
                         }
                         None
                     }
-                    clasp::Setup::NeedNode => Some(Onboarding::NeedNode),
+                    clasp::Setup::NeedRuntime => Some(Onboarding::NeedRuntime),
                     clasp::Setup::NeedClasp(command) => Some(Onboarding::NeedClasp(command)),
                 };
             }
@@ -2537,26 +2540,38 @@ impl AspmApp {
         let Some(step) = self.onboarding else {
             return ContentDialog::new().is_open(false).into();
         };
-        let (title, body, primary, close) = match step {
-            Onboarding::NeedNode => (
-                "Install Node.js",
-                "ASPM clones, pushes and runs projects with Google's clasp, which needs Node.js. \
-                 Node.js was not found.\n\nInstall the Node.js LTS version, then click Check Again \
-                 and ASPM installs clasp for you.",
-                Some("Check Again"),
+        let installing_runtime;
+        let (title, body, primary, secondary, close) = match step {
+            Onboarding::NeedRuntime => (
+                "Install a JavaScript runtime",
+                "ASPM clones, pushes and runs projects with Google's clasp, which needs Node.js or Bun. \
+                 Neither was found.\n\nPick one and ASPM installs it with winget, then installs clasp. \
+                 Node.js is what clasp supports officially; Bun is smaller and runs clasp as well.\n\n\
+                 Or install one yourself, then click Check again:",
+                Some("Install Node.js"),
+                Some("Install Bun"),
                 "Later",
             ),
-            Onboarding::Checking => ("Install Node.js", "Looking for Node.js and clasp...", None, "Hide"),
+            Onboarding::Checking => ("Install a JavaScript runtime", "Looking for Node.js, Bun and clasp...", None, None, "Hide"),
+            Onboarding::InstallingRuntime(runtime) => {
+                installing_runtime = format!(
+                    "Installing {} with winget. Windows may ask for permission. Its output appears in the log.",
+                    runtime.name()
+                );
+                ("Installing runtime", installing_runtime.as_str(), None, None, "Hide")
+            }
             Onboarding::NeedClasp(_) => (
                 "Install clasp",
                 "ASPM clones, pushes and runs projects with Google's clasp, which is not installed yet.\n\n\
                  Install it now? ASPM runs:",
                 Some("Install clasp"),
+                None,
                 "Later",
             ),
             Onboarding::Installing(_) => (
                 "Installing clasp",
                 "Running the command below. Its output appears in the log.",
+                None,
                 None,
                 "Hide",
             ),
@@ -2566,11 +2581,13 @@ impl AspmApp {
                  Apps Script projects. A browser window opens for sign-in.\n\n\
                  Also switch on \"Google Apps Script API\" in your Apps Script settings:",
                 Some("Log In"),
+                None,
                 "Later",
             ),
             Onboarding::LoggingIn => (
                 "Log in to clasp",
                 "Finish the Google sign-in in your browser...",
+                None,
                 None,
                 "Hide",
             ),
@@ -2580,13 +2597,29 @@ impl AspmApp {
             "body",
             TextBlock::new().text(body).text_wrapping(TextWrapping::Wrap).max_width(440.0),
         )];
+        let link = |key: &str, text: &str, msg: fn() -> Msg| {
+            KeyedView::new(key, HyperlinkButton::new().on_click(on_click(context, msg)).content(text))
+        };
+        let busy = || {
+            KeyedView::new(
+                "busy",
+                ProgressRing::new()
+                    .width(24.0)
+                    .height(24.0)
+                    .is_active(true)
+                    .horizontal_alignment(HorizontalAlignment::Left),
+            )
+        };
         match step {
-            Onboarding::NeedNode => items.push(KeyedView::new(
-                "link",
-                HyperlinkButton::new()
-                    .on_click(on_click(context, || Msg::OnboardingOpenNode))
-                    .content(clasp::NODE_DOWNLOAD_URL),
-            )),
+            Onboarding::NeedRuntime => {
+                items.push(link("node", "Download Node.js", || {
+                    Msg::OnboardingOpenUrl(clasp::Runtime::Node.download_url())
+                }));
+                items.push(link("bun", "Install Bun", || {
+                    Msg::OnboardingOpenUrl(clasp::Runtime::Bun.download_url())
+                }));
+                items.push(link("recheck", "Check again", || Msg::OnboardingRecheck));
+            }
             Onboarding::NeedClasp(command) | Onboarding::Installing(command) => items.push(KeyedView::new(
                 "command",
                 TextBlock::new()
@@ -2594,22 +2627,12 @@ impl AspmApp {
                     .font_weight(FontWeight::SEMI_BOLD)
                     .is_text_selection_enabled(true),
             )),
-            Onboarding::NeedLogin => items.push(KeyedView::new(
-                "link",
-                HyperlinkButton::new()
-                    .on_click(on_click(context, || Msg::PushPromptOpenUrl))
-                    .content(clasp::APPS_SCRIPT_SETTINGS_URL),
-            )),
-            Onboarding::Checking | Onboarding::LoggingIn => items.push(
-                KeyedView::new(
-                    "busy",
-                    ProgressRing::new()
-                        .width(24.0)
-                        .height(24.0)
-                        .is_active(true)
-                        .horizontal_alignment(HorizontalAlignment::Left),
-                ),
-            ),
+            Onboarding::NeedLogin => items.push(link("link", clasp::APPS_SCRIPT_SETTINGS_URL, || {
+                Msg::PushPromptOpenUrl
+            })),
+            Onboarding::Checking | Onboarding::InstallingRuntime(_) | Onboarding::LoggingIn => {
+                items.push(busy())
+            }
         }
 
         let mut dialog = ContentDialog::new()
@@ -2620,26 +2643,56 @@ impl AspmApp {
         if let Some(primary) = primary {
             dialog = dialog.primary_button_text(primary);
         }
+        if let Some(secondary) = secondary {
+            dialog = dialog.secondary_button_text(secondary);
+        }
         dialog.content(StackPanel::new().spacing(8.0).min_width(400.0).keyed_children(items))
+    }
+
+    /// Looks for a runtime and clasp again, keeping the dialog open while it does.
+    fn recheck_setup(&mut self) {
+        self.onboarding = Some(Onboarding::Checking);
+        spawn_setup_check(self.notifier.clone());
     }
 
     /// Acts on the onboarding dialog's buttons. "Later"/"Hide" just closes it; a running
     /// install or login carries on and reopens the dialog when it finishes.
-    fn resolve_onboarding(&mut self, yes: bool) {
+    fn resolve_onboarding(&mut self, result: ContentDialogResult) {
         let Some(step) = self.onboarding.take() else {
             return;
         };
-        if !yes {
-            if matches!(step, Onboarding::NeedNode | Onboarding::NeedClasp(_) | Onboarding::NeedLogin) {
+        let choice = match result {
+            ContentDialogResult::Primary => 1,
+            ContentDialogResult::Secondary => 2,
+            _ => 0,
+        };
+        if choice == 0 {
+            if matches!(step, Onboarding::NeedRuntime | Onboarding::NeedClasp(_) | Onboarding::NeedLogin) {
                 self.notifier.log("clasp setup skipped. It is offered again the next time ASPM starts.");
             }
             return;
         }
         let n = self.notifier.clone();
         match step {
-            Onboarding::NeedNode => {
-                self.onboarding = Some(Onboarding::Checking);
-                spawn_setup_check(n);
+            Onboarding::NeedRuntime => {
+                let runtime = if choice == 1 { clasp::Runtime::Node } else { clasp::Runtime::Bun };
+                self.onboarding = Some(Onboarding::InstallingRuntime(runtime));
+                thread::spawn(move || {
+                    let command = runtime.install_command();
+                    n.log(format!("\n> {command}"));
+                    run_logged(&n, command, None);
+                    let setup = clasp::check_setup();
+                    if setup == clasp::Setup::NeedRuntime {
+                        n.log(format!(
+                            "FAILED: {} was not installed. Opening its download page; install it, then click Check again.",
+                            runtime.name()
+                        ));
+                        open_url(runtime.download_url());
+                    } else {
+                        n.log(format!("SUCCESS: {} installed.", runtime.name()));
+                    }
+                    n.send(AppEvent::Setup(setup));
+                });
             }
             Onboarding::NeedClasp(command) => {
                 self.onboarding = Some(Onboarding::Installing(command));
@@ -2660,7 +2713,7 @@ impl AspmApp {
                     n.send(AppEvent::ClaspLoggedIn(ok));
                 });
             }
-            Onboarding::Checking | Onboarding::Installing(_) | Onboarding::LoggingIn => {}
+            Onboarding::Checking | Onboarding::InstallingRuntime(_) | Onboarding::Installing(_) | Onboarding::LoggingIn => {}
         }
     }
 
@@ -3574,7 +3627,7 @@ fn spawn_setup_check(n: Notifier) {
         let setup = clasp::check_setup();
         match setup {
             clasp::Setup::Ready => {}
-            clasp::Setup::NeedNode => n.log("clasp and Node.js not found. Install Node.js to use ASPM."),
+            clasp::Setup::NeedRuntime => n.log("clasp not found, and neither Node.js nor Bun to install it with."),
             clasp::Setup::NeedClasp(_) => n.log("clasp not found."),
         }
         n.send(AppEvent::Setup(setup));

@@ -14,7 +14,8 @@ Projects and settings live in `%USERPROFILE%\.clasp_automator_config.json` and
 
 Requires Node.js with clasp installed and logged in (`npm i -g @google/clasp`, `clasp login`).
 On start ASPM checks for clasp; if it is missing, an onboarding dialog installs it (with npm, or bun when
-npm is absent) and then runs `clasp login`. Without Node.js it links to the Node.js download page.
+npm is absent) and then runs `clasp login`. With neither Node.js nor Bun it offers to install one of them
+with winget (or links to their download pages), then continues with clasp.
 
 ## Build
 

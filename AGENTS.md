@@ -65,7 +65,10 @@ cargo test live_clone -- --ignored --nocapture  # real clasp list/versions/clone
   ```
   Saat start, ASPM mengecek clasp (`clasp::check_setup`). Kalau belum ada, dialog onboarding
   menawarkan install (`npm install -g @google/clasp`, atau `bun add -g` kalau npm tidak ada) lalu
-  `clasp login`. PATH dibaca ulang dari registry, jadi Node.js yang baru dipasang terdeteksi tanpa restart.
+  `clasp login`. Kalau Node.js dan Bun dua-duanya tidak ada, dialog menawarkan install salah satunya lewat
+  winget (`clasp::Runtime`). PATH dibaca ulang dari registry, jadi runtime yang baru dipasang terdeteksi
+  tanpa restart. clasp lewat Bun jalan (shim Bun memakai Bun kalau Node.js tidak ada), tapi resminya clasp
+  hanya mendukung Node.js >= 20.
 - Fitur **Run** butuh ASPM Bridge extension terpasang di Chrome.
 
 ## Config & State
