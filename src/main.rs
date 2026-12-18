@@ -5,6 +5,7 @@ mod bridge;
 mod clasp;
 mod claspignore;
 mod clean;
+mod compat;
 mod config;
 mod single_instance;
 mod sync;

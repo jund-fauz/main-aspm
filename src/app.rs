@@ -6,7 +6,7 @@ use crate::config::{
     Settings,
 };
 use crate::util::{self, Script};
-use crate::{clasp, claspignore, clean, single_instance, sync};
+use crate::{clasp, claspignore, clean, compat, single_instance, sync};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -421,6 +421,8 @@ pub(crate) struct AspmApp {
     sync_prompt: Option<SyncPrompt>,
     diff_dialog: Option<DiffDialog>,
     diff_generation: u64,
+    /// Outdated plugin/extension versions already warned about this run ("plugin:1.7.0")
+    version_warnings: HashSet<String>,
     messages: VecDeque<(String, String)>,
     onboarding: Option<Onboarding>,
 }
@@ -479,6 +481,7 @@ impl Component for AspmApp {
             sync_prompt: None,
             diff_dialog: None,
             diff_generation: 0,
+            version_warnings: HashSet::new(),
             messages: VecDeque::new(),
             onboarding: None,
         };
@@ -1103,6 +1106,9 @@ impl AspmApp {
             "defaultPreserved": DEFAULT_PRESERVED,
             "defaultAutoArchiveDays": DEFAULT_AUTO_ARCHIVE_DAYS,
             "defaultArchiveDeleteDays": DEFAULT_ARCHIVE_DELETE_DAYS,
+            "appVersion": compat::APP_VERSION,
+            "features": compat::APP_FEATURES,
+            "minPluginVersion": compat::MIN_PLUGIN_VERSION,
         })
     }
 
@@ -1133,7 +1139,13 @@ impl AspmApp {
         }))
     }
 
-    fn on_peer_connected(&self, peer_id: u64) {
+    fn on_peer_connected(&mut self, peer_id: u64) {
+        let version = self.bridge.as_ref().and_then(|b| b.peer_version(peer_id));
+        if let Some(warning) = compat::plugin_warning(version.as_deref()) {
+            // Plugins too old to read minPluginVersion still show "notice" as a balloon
+            self.send_peer(peer_id, &json!({"type": "notice", "title": "Update the ASPM plugin", "body": warning}));
+            self.warn_version_once(format!("plugin:{}", version.unwrap_or_default()), "Update the WebStorm Plugin", warning);
+        }
         self.send_peer(peer_id, &self.state_payload());
         let tail = log_tail(&self.log, 65_536);
         self.send_peer(peer_id, &json!({"type": "log_snapshot", "text": tail}));
@@ -3851,13 +3863,41 @@ impl AspmApp {
         }
     }
 
-    fn on_bridge_clients(&mut self, ids: &[u64]) {
-        self.chrome_clients = ids.len();
-        self.bridge_status = if ids.is_empty() {
+    /// Logs a version warning and shows it once per app run.
+    fn warn_version_once(&mut self, key: String, title: &str, warning: String) {
+        if self.version_warnings.insert(key) {
+            self.notifier.log(format!("WARNING: {warning}"));
+            self.messages.push_back((title.into(), warning));
+        }
+    }
+
+    /// Chrome status, flagging extensions too old for this app.
+    fn update_bridge_status(&mut self) {
+        let versions = self.bridge.as_ref().map(|b| b.client_versions()).unwrap_or_default();
+        // A version only counts once the extension's "hello" has arrived
+        let outdated: Vec<String> = versions
+            .iter()
+            .filter_map(|(_, v)| v.as_deref())
+            .filter(|v| compat::is_older(Some(v), compat::MIN_EXTENSION_VERSION))
+            .map(String::from)
+            .collect();
+        self.bridge_status = if versions.is_empty() {
             ("Chrome: not connected".into(), STATUS_GRAY)
+        } else if !outdated.is_empty() {
+            (format!("Chrome: connected ({}) - update the ASPM Bridge extension", versions.len()), ORANGE)
         } else {
-            (format!("Chrome: connected ({})", ids.len()), OK_GREEN)
+            (format!("Chrome: connected ({})", versions.len()), OK_GREEN)
         };
+        for v in outdated {
+            if let Some(warning) = compat::extension_warning(Some(&v)) {
+                self.warn_version_once(format!("extension:{v}"), "Update the Chrome Extension", warning);
+            }
+        }
+    }
+
+    fn on_bridge_clients(&mut self, ids: &[u64]) {
+        self.update_bridge_status();
+        self.chrome_clients = ids.len();
         // Runs sent to a Chrome that went away will never report back
         let lost: Vec<String> = self
             .pending_runs
@@ -3884,6 +3924,17 @@ impl AspmApp {
     }
 
     fn on_bridge_message(&mut self, msg: &Value) {
+        if msg["type"] == "hello" {
+            // Extensions before 1.1 send no version at all
+            if msg["version"].as_str().is_none() {
+                if let Some(warning) = compat::extension_warning(None) {
+                    self.warn_version_once("extension:".into(), "Update the Chrome Extension", warning);
+                }
+            }
+            self.update_bridge_status();
+            self.broadcast_state();
+            return;
+        }
         if msg["type"] == "refreshed" {
             let count = msg["count"].as_u64().unwrap_or(0);
             if count > 0 {
