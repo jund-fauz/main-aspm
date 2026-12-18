@@ -529,6 +529,8 @@ pub struct MergeOutcome {
     pub conflicts: Vec<String>,
     /// Files that took the other side's change cleanly
     pub updated: Vec<String>,
+    /// Files written with conflict markers, with the three sides a merge tool needs
+    pub text_conflicts: BTreeMap<String, MergeSides>,
 }
 
 /// Brings `theirs`' changes (relative to `base`) into `ours`, file by file. Only `paths` are
@@ -540,7 +542,8 @@ pub fn merge_trees(
     paths: &BTreeSet<String>,
     labels: Labels,
 ) -> MergeOutcome {
-    let mut outcome = MergeOutcome { writes: BTreeMap::new(), conflicts: Vec::new(), updated: Vec::new() };
+    let mut outcome =
+        MergeOutcome { writes: BTreeMap::new(), conflicts: Vec::new(), updated: Vec::new(), text_conflicts: BTreeMap::new() };
     for path in paths {
         let b = base.get(path).and_then(Option::as_ref);
         let o = ours.get(path);
@@ -561,6 +564,10 @@ pub fn merge_trees(
                 }
                 if n > 0 {
                     outcome.conflicts.push(format!("{path} ({n} conflict{})", if n == 1 { "" } else { "s" }));
+                    outcome.text_conflicts.insert(
+                        path.clone(),
+                        MergeSides { base: b.cloned().unwrap_or_default(), ours: o.clone(), theirs: t.clone() },
+                    );
                 } else {
                     outcome.updated.push(path.clone());
                 }
@@ -601,6 +608,33 @@ pub struct StashEntry {
     pub files: BTreeMap<String, Option<String>>,
 }
 
+/// The three versions of a conflicted file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeSides {
+    /// At the last sync ("" when the file did not exist)
+    pub base: String,
+    /// Local, before the merge
+    pub ours: String,
+    /// Google (Merge) or the stash (Stash Pop)
+    pub theirs: String,
+}
+
+/// A Merge or Stash Pop that left conflicts, like git's MERGE_HEAD: what Abort Merge puts back
+/// and what a 3-way merge tool shows. Cleared once no conflicted file has markers left.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MergeState {
+    pub script_id: String,
+    pub created: i64,
+    /// Label of the other side in the markers: "REMOTE" or "STASH"
+    pub theirs_label: String,
+    /// The content each path had before the merge wrote it (None: did not exist)
+    pub restore: BTreeMap<String, Option<String>>,
+    /// The base before the merge, put back by Abort (None: the merge did not change it)
+    pub prev_base: Option<Tree>,
+    /// Files written with conflict markers
+    pub files: BTreeMap<String, MergeSides>,
+}
+
 /// Where ASPM keeps one project's base and stash: `%USERPROFILE%\.aspm\sync\<folder>-<hash>`.
 pub struct Store {
     dir: PathBuf,
@@ -635,6 +669,26 @@ impl Store {
 
     fn stash_file(&self) -> PathBuf {
         self.dir.join("stash.json")
+    }
+
+    fn merge_file(&self) -> PathBuf {
+        self.dir.join("merge.json")
+    }
+
+    pub fn load_merge(&self) -> Option<MergeState> {
+        std::fs::read(self.merge_file()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    pub fn save_merge(&self, state: &MergeState) -> Result<(), String> {
+        self.write_json(&self.merge_file(), state)
+    }
+
+    /// Forgets an unfinished merge (after Pull, Push, Abort, or once it is resolved).
+    pub fn clear_merge(&self) -> Result<(), String> {
+        match std::fs::remove_file(self.merge_file()) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
     }
 
     pub fn load_base(&self) -> Option<Tree> {
@@ -715,11 +769,71 @@ pub fn stash_pop(root: &Path, store: &Store, local: &Tree) -> Result<Option<(Sta
     let paths: BTreeSet<String> = entry.files.keys().cloned().collect();
     let outcome = merge_trees(&entry.base, local, &entry.files, &paths, LOCAL_STASH);
     apply_writes(root, &outcome.writes)?;
+    // The base is untouched, so the script id (only needed to restore a base) can stay empty
+    record_merge(store, "", LOCAL_STASH.theirs, None, local, &outcome)?;
     if outcome.conflicts.is_empty() {
         stashes.pop();
         store.save_stashes(&stashes)?;
     }
     Ok(Some((entry, outcome)))
+}
+
+/// Remembers a merge that left conflicts (or forgets the previous one when it left none).
+/// `ours` is the local tree before `outcome.writes` were applied.
+pub fn record_merge(
+    store: &Store,
+    script_id: &str,
+    theirs_label: &str,
+    prev_base: Option<Tree>,
+    ours: &Tree,
+    outcome: &MergeOutcome,
+) -> Result<(), String> {
+    if outcome.text_conflicts.is_empty() {
+        return store.clear_merge();
+    }
+    store.save_merge(&MergeState {
+        script_id: script_id.into(),
+        created: crate::util::now_unix(),
+        theirs_label: theirs_label.into(),
+        restore: outcome.writes.keys().map(|p| (p.clone(), ours.get(p).cloned())).collect(),
+        prev_base,
+        files: outcome.text_conflicts.clone(),
+    })
+}
+
+/// The unfinished merge and its files that still hold conflict markers. A merge with none left
+/// is finished: it is forgotten and None returned.
+pub fn active_merge(store: &Store, local: &Tree) -> Option<(MergeState, Vec<String>)> {
+    let state = store.load_merge()?;
+    let unresolved: Vec<String> =
+        state.files.keys().filter(|p| local.get(*p).is_some_and(|t| has_conflict_markers(t))).cloned().collect();
+    if unresolved.is_empty() {
+        let _ = store.clear_merge();
+        return None;
+    }
+    Some((state, unresolved))
+}
+
+/// Undoes the unfinished merge: every file it wrote gets its old content back, and the base
+/// what it was before. Returns the restored paths, or None when no merge is in progress.
+pub fn abort_merge(root: &Path, store: &Store) -> Result<Option<Vec<String>>, String> {
+    let Some(state) = store.load_merge() else {
+        return Ok(None);
+    };
+    apply_writes(root, &state.restore)?;
+    if let Some(base) = &state.prev_base {
+        store.save_base(&state.script_id, base)?;
+    }
+    store.clear_merge()?;
+    Ok(Some(state.restore.into_keys().collect()))
+}
+
+/// Resolves one conflicted file by taking one side whole (`git checkout --ours/--theirs`).
+pub fn take_side(root: &Path, store: &Store, path: &str, theirs: bool) -> Result<(), String> {
+    let state = store.load_merge().ok_or("No merge is in progress.")?;
+    let sides = state.files.get(path).ok_or_else(|| format!("{path} has no merge conflict."))?;
+    let text = if theirs { &sides.theirs } else { &sides.ours };
+    apply_writes(root, &BTreeMap::from([(path.to_string(), Some(text.clone()))]))
 }
 
 /// Puts the base content back for files changed or deleted locally. Files added locally are left
@@ -925,6 +1039,86 @@ mod tests {
         assert!(!project.join("Old.js").exists());
         assert!(store.stashes().is_empty());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merge_state_abort_and_take_side() {
+        let root = temp_dir("merge");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = Store::in_root(&root.join("store"), &project.to_string_lossy());
+        let base = tree(&[("Code.js", "a\nb\nc\n"), ("Other.js", "o\n")]);
+        let local = tree(&[("Code.js", "a\nLOCAL\nc\n"), ("Other.js", "o\n")]);
+        let remote = tree(&[("Code.js", "a\nGOOGLE\nc\n"), ("Other.js", "o2\n"), ("Added.js", "x\n")]);
+        apply_writes(&project, &as_sides(&local)).unwrap();
+        store.save_base("S", &base).unwrap();
+
+        // Merge the way the app does: write, move the base to Google, remember the merge
+        let merge = |store: &Store| {
+            let paths = base.keys().chain(local.keys()).chain(remote.keys()).cloned().collect();
+            let outcome = merge_trees(&as_sides(&base), &local, &as_sides(&remote), &paths, LOCAL_REMOTE);
+            apply_writes(&project, &outcome.writes).unwrap();
+            store.save_base("S", &remote).unwrap();
+            record_merge(store, "S", LOCAL_REMOTE.theirs, Some(base.clone()), &local, &outcome).unwrap();
+            outcome
+        };
+        let outcome = merge(&store);
+        assert_eq!(outcome.text_conflicts.keys().collect::<Vec<_>>(), ["Code.js"]);
+        let sides = &outcome.text_conflicts["Code.js"];
+        assert_eq!((sides.base.as_str(), sides.ours.as_str(), sides.theirs.as_str()), ("a\nb\nc\n", "a\nLOCAL\nc\n", "a\nGOOGLE\nc\n"));
+        let now = read_tree(&project);
+        let (_, unresolved) = active_merge(&store, &now).expect("merge in progress");
+        assert_eq!(unresolved, ["Code.js"]);
+
+        // Abort: every written file and the base go back
+        assert_eq!(abort_merge(&project, &store).unwrap().unwrap(), ["Added.js", "Code.js", "Other.js"]);
+        assert_eq!(read_tree(&project), local);
+        assert_eq!(store.load_base().unwrap(), base);
+        assert!(store.load_merge().is_none());
+        assert!(abort_merge(&project, &store).unwrap().is_none());
+
+        // Merge again, take Google's side: the merge is finished
+        merge(&store);
+        take_side(&project, &store, "Code.js", true).unwrap();
+        assert_eq!(std::fs::read_to_string(project.join("Code.js")).unwrap(), "a\nGOOGLE\nc\n");
+        assert!(active_merge(&store, &read_tree(&project)).is_none());
+        assert!(store.load_merge().is_none(), "a resolved merge is forgotten");
+
+        // A clean merge leaves no state behind
+        let clean = merge_trees(&as_sides(&base), &base, &as_sides(&remote), &BTreeSet::new(), LOCAL_REMOTE);
+        record_merge(&store, "S", "REMOTE", None, &base, &clean).unwrap();
+        assert!(store.load_merge().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stash_pop_conflict_can_be_aborted() {
+        let root = temp_dir("stashmerge");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = Store::in_root(&root.join("store"), &project.to_string_lossy());
+        let base = tree(&[("Code.js", "a\nb\n")]);
+        let local = tree(&[("Code.js", "a\nSTASHED\n")]);
+        apply_writes(&project, &as_sides(&local)).unwrap();
+        stash(&project, &store, &base, &local, "s").unwrap();
+        let now = tree(&[("Code.js", "a\nPULLED\n")]);
+        apply_writes(&project, &as_sides(&now)).unwrap();
+        let (_, outcome) = stash_pop(&project, &store, &now).unwrap().unwrap();
+        assert_eq!(outcome.conflicts.len(), 1);
+        let state = store.load_merge().unwrap();
+        assert_eq!(state.theirs_label, "STASH");
+        abort_merge(&project, &store).unwrap().unwrap();
+        assert_eq!(read_tree(&project), now);
+        assert_eq!(store.stashes().len(), 1, "the stash survives an aborted pop");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn read_tree(dir: &Path) -> Tree {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap()))
+            .collect()
     }
 
     #[test]

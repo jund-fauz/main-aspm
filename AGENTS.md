@@ -21,7 +21,9 @@ Fitur utama per project:
   `global.d.ts`, `index.d.ts`, `tsconfig.json`) dan tulis file remote. Kalau ada perubahan lokal
   sejak sync terakhir, tanya dulu: *Stash & Pull* / *Discard & Pull* / *Cancel*.
 - **Diff** — dialog lokal vs remote (Google) per file, dengan aksi ala git: **Merge** (3-way,
-  marker konflik), **Stash**, **Stash Pop**, **Drop Stash**, **Discard**, plus Pull/Push.
+  marker konflik), **Stash**, **Stash Pop**, **Drop Stash**, **Discard**, plus Pull/Push. Selama
+  merge masih konflik: **Use Local** / **Use Google** per file dan **Abort Merge**; status merge
+  disimpan di `merge.json` (lihat `sync::MergeState`), plugin membuka merge tool 3 panel IntelliJ.
 - **Push** — ditolak kalau masih ada marker konflik; kalau remote berubah sejak sync terakhir,
   tanya *Merge* / *Force Push* / *Cancel*.
 - **Add Project** — by script ID, editor URL, atau judul (pencarian judul hanya
@@ -37,7 +39,8 @@ Fitur utama per project:
 - `src/clean.rs` — pembersihan folder saat Pull (mempertahankan file settings).
 - `src/sync.rs` — model ala git: base (snapshot remote saat Pull/Push/Merge terakhir, di
   `%USERPROFILE%\.aspm\sync\`), baca file lokal (`clasp status --json`), fetch remote ke folder
-  temp (`clasp clone ... -P .`), diff (Myers), merge 3-way, stash/discard.
+  temp (`clasp clone ... -P .`), diff (Myers), merge 3-way, stash/discard, status merge
+  (`merge.json`: isi file sebelum merge untuk Abort + 3 sisi tiap file konflik).
 - `src/bridge.rs` — server WebSocket untuk ASPM Bridge extension.
 - `src/single_instance.rs` — pencegahan instance ganda.
 - `src/util.rs` — util umum.

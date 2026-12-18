@@ -89,32 +89,50 @@ pub(crate) enum AppEvent {
 }
 
 /// Git-like operations on a project folder (see `sync.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SyncOp {
     Merge,
     Stash,
     StashPop,
     StashDrop,
     Discard,
+    /// Undo the unfinished Merge or Stash Pop (`git merge --abort`)
+    AbortMerge,
+    /// Resolve a conflicted file with one whole side (`git checkout --ours/--theirs`)
+    UseLocal(String),
+    UseRemote(String),
 }
 
 impl SyncOp {
-    fn from_cmd(cmd: &str) -> Option<Self> {
+    /// From a peer command; `path` is the conflicted file for use_local / use_remote.
+    fn from_cmd(cmd: &str, file: &str) -> Option<Self> {
         match cmd {
             "merge" => Some(Self::Merge),
             "stash" => Some(Self::Stash),
             "stash_pop" => Some(Self::StashPop),
             "stash_drop" => Some(Self::StashDrop),
             "discard" => Some(Self::Discard),
+            "abort_merge" => Some(Self::AbortMerge),
+            "use_local" if !file.is_empty() => Some(Self::UseLocal(file.into())),
+            "use_remote" if !file.is_empty() => Some(Self::UseRemote(file.into())),
             _ => None,
         }
     }
 
-    fn busy_label(self) -> &'static str {
+    fn busy_label(&self) -> &'static str {
         match self {
-            Self::Merge => "Merging...",
+            Self::Merge | Self::AbortMerge | Self::UseLocal(_) | Self::UseRemote(_) => "Merging...",
             Self::Stash | Self::StashPop | Self::StashDrop => "Stashing...",
             Self::Discard => "Discarding...",
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Merge | Self::UseLocal(_) | Self::UseRemote(_) => "Merge",
+            Self::AbortMerge => "Abort Merge",
+            Self::Stash | Self::StashPop | Self::StashDrop => "Stash",
+            Self::Discard => "Discard",
         }
     }
 }
@@ -184,6 +202,8 @@ pub(crate) struct DiffReport {
     files: Vec<sync::FileDiff>,
     stash_count: usize,
     stash_label: Option<String>,
+    /// An unfinished Merge/Stash Pop and its files that still have conflict markers
+    merge: Option<(sync::MergeState, Vec<String>)>,
 }
 
 /// Cloneable handle for background threads to send events to the UI component.
@@ -1227,7 +1247,7 @@ impl AspmApp {
                     n.send(AppEvent::PeerDiff { peer_id, req_id, result });
                 });
             }
-            "merge" | "stash" | "stash_pop" | "stash_drop" | "discard" => {
+            "merge" | "stash" | "stash_pop" | "stash_drop" | "discard" | "abort_merge" | "use_local" | "use_remote" => {
                 let Some(i) = self.find_project_index(
                     msg["id"].as_str().unwrap_or(""),
                     msg["path"].as_str().unwrap_or(""),
@@ -1235,7 +1255,10 @@ impl AspmApp {
                     reply(self, false, Some("Project not found in ASPM."));
                     return;
                 };
-                let op = SyncOp::from_cmd(cmd).expect("matched above");
+                let Some(op) = SyncOp::from_cmd(cmd, msg["file"].as_str().unwrap_or("")) else {
+                    reply(self, false, Some("Choose a conflicted file."));
+                    return;
+                };
                 match self.start_sync_op(self.projects[i].clone(), op, true) {
                     Ok(()) => reply(self, true, None),
                     Err(e) => reply(self, false, Some(&e)),
@@ -2996,7 +3019,7 @@ impl AspmApp {
         }
 
         let action = |label: &'static str, enabled: bool, op: SyncOp, tip: &'static str| -> View {
-            compact_btn(None, enabled && !busy, on_click(context, move || Msg::DiffOp(op))).content(label).tooltip(tip)
+            compact_btn(None, enabled && !busy, on_click(context, move || Msg::DiffOp(op.clone()))).content(label).tooltip(tip)
         };
         let stash_tip = report
             .and_then(|r| r.stash_label.clone())
@@ -3015,6 +3038,60 @@ impl AspmApp {
                 action("Discard", has_base && local_changes, SyncOp::Discard, "Restore changed files to the last sync (new files are kept)"),
             )),
         ));
+
+        if let Some((state, unresolved)) = report.and_then(|r| r.merge.as_ref()) {
+            let theirs = if state.theirs_label == "STASH" { "Stash" } else { "Google" };
+            let selected_path = report
+                .filter(|r| !r.files.is_empty())
+                .map(|r| r.files[d.selected.min(r.files.len() - 1)].path.clone())
+                .filter(|p| unresolved.contains(p));
+            let file_btn = |label: String, op: Option<SyncOp>, tip: String| -> View {
+                let enabled = op.is_some() && !busy;
+                compact_btn(None, enabled, on_click(context, move || match &op {
+                    Some(op) => Msg::DiffOp(op.clone()),
+                    None => Msg::DiffRefresh,
+                }))
+                .content(label)
+                .tooltip(tip)
+            };
+            let pick_tip = "Select a conflicted file in the list first".to_string();
+            rows.push(KeyedView::new(
+                "merge",
+                Border::new()
+                    .background(ThemeBrush::CardBackground)
+                    .border_brush(ORANGE)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .padding(Thickness::xy(8.0, 6.0))
+                    .content(StackPanel::new().spacing(6.0).children((
+                        TextBlock::new()
+                            .text(format!(
+                                "Merge in progress: {} file(s) still in conflict: {}",
+                                unresolved.len(),
+                                unresolved.join(", ")
+                            ))
+                            .font_size(12.0)
+                            .text_wrapping(TextWrapping::Wrap),
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
+                            file_btn(
+                                "Use Local".into(),
+                                selected_path.clone().map(SyncOp::UseLocal),
+                                selected_path.as_ref().map_or(pick_tip.clone(), |p| format!("Keep your local version of {p} (drops {theirs}'s change)")),
+                            ),
+                            file_btn(
+                                format!("Use {theirs}"),
+                                selected_path.clone().map(SyncOp::UseRemote),
+                                selected_path.as_ref().map_or(pick_tip.clone(), |p| format!("Take {theirs}'s version of {p} (drops your change)")),
+                            ),
+                            file_btn(
+                                "Abort Merge".into(),
+                                Some(SyncOp::AbortMerge),
+                                "Put every file back as it was before the merge".into(),
+                            ),
+                        )),
+                    ))),
+            ));
+        }
 
         if let Some(r) = report.filter(|r| !r.files.is_empty()) {
             let selected = d.selected.min(r.files.len() - 1);
@@ -3383,11 +3460,7 @@ impl AspmApp {
         self.broadcast_state();
         let n = self.notifier.clone();
         thread::spawn(move || {
-            let title = match op {
-                SyncOp::Merge => "Merge",
-                SyncOp::Stash | SyncOp::StashPop | SyncOp::StashDrop => "Stash",
-                SyncOp::Discard => "Discard",
-            };
+            let title = op.title();
             let text = match run_sync_op(&project, op, &n) {
                 Ok(text) => text,
                 Err(e) => {
@@ -4311,7 +4384,11 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
             n.log(format!("FAILED: {name} push blocked: unresolved merge conflicts in {}.", conflicted.join(", ")));
             n.message(
                 "Unresolved Conflicts",
-                format!("{name} still has merge conflict markers in:\n{files}\n\nEdit the <<<<<<< / ======= / >>>>>>> blocks, then push again."),
+                format!(
+                    "{name} still has merge conflict markers in:\n{files}\n\nResolve them in Diff (Use Local / Use Google, \
+                     or the merge tool in WebStorm) or edit the <<<<<<< / ======= / >>>>>>> blocks, then push again. \
+                     Abort Merge puts your files back as they were before the merge."
+                ),
             );
             return;
         }
@@ -4383,6 +4460,7 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
                 if let Err(e) = store.save_base(&job.script_id, local) {
                     n.log(format!("Could not save the sync base: {e}"));
                 }
+                let _ = store.clear_merge();
             }
             n.send(AppEvent::Pushed {
                 script_id: job.script_id,
@@ -4542,6 +4620,8 @@ fn pull_project(project: &Project, preserved: &[String], mode: PullMode, n: &Not
     if let Err(e) = store.save_base(&project.id, &remote.tree) {
         n.log(format!("Could not save the sync base: {e}"));
     }
+    // Pull replaced every file, so an unfinished merge is gone too
+    let _ = store.clear_merge();
     let stashes = store.stashes().len();
     let stash_note = if stashes > 0 { format!(" {stashes} stash(es) saved: use Diff > Stash Pop.") } else { String::new() };
     n.log(format!("SUCCESS: {name} updated. ({} files){stash_note}", remote.tree.len()));
@@ -4556,7 +4636,9 @@ fn build_diff_report(project: &Project) -> Result<DiffReport, String> {
     let base = store.load_base();
     let files = sync::compare(base.as_ref(), &local, &remote.tree);
     let stashes = store.stashes();
+    let merge = sync::active_merge(&store, &local);
     Ok(DiffReport {
+        merge,
         has_base: base.is_some(),
         files,
         stash_count: stashes.len(),
@@ -4572,6 +4654,16 @@ fn diff_payload(req_id: &str, result: &Result<DiffReport, String>) -> Value {
             "hasBase": report.has_base,
             "stashCount": report.stash_count,
             "stashLabel": report.stash_label,
+            // Unfinished Merge/Stash Pop: the three sides of each file still in conflict
+            "merge": report.merge.as_ref().map(|(state, unresolved)| json!({
+                "theirsLabel": state.theirs_label,
+                "files": unresolved.iter().filter_map(|p| state.files.get(p).map(|s| json!({
+                    "path": p,
+                    "base": s.base,
+                    "local": s.ours,
+                    "theirs": s.theirs,
+                }))).collect::<Vec<_>>(),
+            })),
             "files": report.files.iter().map(|f| json!({
                 "path": f.path,
                 "summary": f.summary(report.has_base),
@@ -4594,7 +4686,7 @@ fn run_sync_op(project: &Project, op: SyncOp, n: &Notifier) -> Result<String, St
     let root = Path::new(&project.path);
     let name = util::format_name_from_path(&project.path);
     let store = sync::Store::for_project(&project.path);
-    match op {
+    match &op {
         SyncOp::Merge => {
             n.log(format!("\n> Merging changes from Google into {name}..."));
             let base = store.load_base().ok_or(NO_BASE_ERROR)?;
@@ -4604,6 +4696,7 @@ fn run_sync_op(project: &Project, op: SyncOp, n: &Notifier) -> Result<String, St
             let outcome = sync::merge_trees(&sync::as_sides(&base), &local, &sync::as_sides(&remote.tree), &paths, sync::LOCAL_REMOTE);
             sync::apply_writes(root, &outcome.writes)?;
             store.save_base(&project.id, &remote.tree)?;
+            sync::record_merge(&store, &project.id, sync::LOCAL_REMOTE.theirs, Some(base), &local, &outcome)?;
             let mut text = if outcome.updated.is_empty() && outcome.conflicts.is_empty() {
                 "Already up to date: Google has no changes you don't have.".to_string()
             } else {
@@ -4617,7 +4710,9 @@ fn run_sync_op(project: &Project, op: SyncOp, n: &Notifier) -> Result<String, St
             } else {
                 n.log(format!("CONFLICT: {name}: {}", outcome.conflicts.join("; ")));
                 text.push_str(&format!(
-                    "\n\nConflicts to fix by hand:\n{}\n\nEdit the <<<<<<< LOCAL / ======= / >>>>>>> REMOTE blocks, then Push.",
+                    "\n\nConflicts:\n{}\n\nResolve each file: Use Local / Use Google here, the merge tool in WebStorm, \
+                     or edit the <<<<<<< LOCAL / ======= / >>>>>>> REMOTE blocks. Then Push. \
+                     Abort Merge puts everything back as it was before the merge.",
                     list_preview(&outcome.conflicts, 12)
                 ));
             }
@@ -4644,8 +4739,9 @@ fn run_sync_op(project: &Project, op: SyncOp, n: &Notifier) -> Result<String, St
             } else {
                 n.log(format!("CONFLICT: {name}: {}", outcome.conflicts.join("; ")));
                 Ok(format!(
-                    "Applied \"{}\" with conflicts:\n{}\n\nFix the <<<<<<< LOCAL / ======= / >>>>>>> STASH blocks. \
-                     The stash was kept: Drop Stash when you are done.",
+                    "Applied \"{}\" with conflicts:\n{}\n\nResolve each file (Use Local / Use Stash, or edit the \
+                     <<<<<<< LOCAL / ======= / >>>>>>> STASH blocks). The stash was kept: Drop Stash when you are \
+                     done, or Abort Merge to undo the pop.",
                     entry.message,
                     list_preview(&outcome.conflicts, 12)
                 ))
@@ -4659,6 +4755,25 @@ fn run_sync_op(project: &Project, op: SyncOp, n: &Notifier) -> Result<String, St
             store.save_stashes(&stashes)?;
             n.log(format!("Dropped stash \"{}\" of {name}.", entry.message));
             Ok(format!("Dropped \"{}\".", entry.message))
+        }
+        SyncOp::AbortMerge => {
+            let Some(restored) = sync::abort_merge(root, &store)? else {
+                return Ok("No merge is in progress.".into());
+            };
+            n.log(format!("Aborted the merge of {name}: restored {}", restored.join(", ")));
+            Ok(format!("Merge aborted: {} file(s) are back as they were before it.\n{}", restored.len(), list_preview(&restored, 12)))
+        }
+        SyncOp::UseLocal(file) | SyncOp::UseRemote(file) => {
+            let theirs = matches!(op, SyncOp::UseRemote(_));
+            sync::take_side(root, &store, file, theirs)?;
+            let label = store.load_merge().map(|m| m.theirs_label).unwrap_or_default();
+            let side = if !theirs { "local" } else if label == "STASH" { "stash" } else { "Google" };
+            n.log(format!("[{name}] Resolved {file} with the {side} version."));
+            let local = sync::read_local(root)?;
+            Ok(match sync::active_merge(&store, &local) {
+                Some((_, left)) => format!("{file}: kept the {side} version. Still in conflict:\n{}", list_preview(&left, 12)),
+                None => format!("{file}: kept the {side} version. All conflicts are resolved: Push when ready."),
+            })
         }
         SyncOp::Discard => {
             let base = store.load_base().ok_or(NO_BASE_ERROR)?;
@@ -4691,6 +4806,28 @@ fn list_preview(items: &[String], max: usize) -> String {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn diff_payload_carries_the_merge_sides() {
+        let state = sync::MergeState {
+            script_id: "S".into(),
+            created: 0,
+            theirs_label: "REMOTE".into(),
+            restore: std::collections::BTreeMap::new(),
+            prev_base: None,
+            files: std::collections::BTreeMap::from([
+                ("A.js".to_string(), sync::MergeSides { base: "b".into(), ours: "o".into(), theirs: "t".into() }),
+                ("Done.js".to_string(), sync::MergeSides { base: "".into(), ours: "".into(), theirs: "".into() }),
+            ]),
+        };
+        let report = DiffReport { has_base: true, files: vec![], stash_count: 0, stash_label: None, merge: Some((state, vec!["A.js".into()])) };
+        let v = diff_payload("r", &Ok(report));
+        assert_eq!(v["merge"]["theirsLabel"], "REMOTE");
+        // Only files still in conflict, with the field names the plugin's MergeFile reads
+        assert_eq!(v["merge"]["files"], json!([{"path": "A.js", "base": "b", "local": "o", "theirs": "t"}]));
+        let none = DiffReport { has_base: true, files: vec![], stash_count: 0, stash_label: None, merge: None };
+        assert!(diff_payload("r", &Ok(none))["merge"].is_null());
+    }
     #[test]
     fn stray_clasp_files_reports_without_deleting() {
         let root = std::env::temp_dir().join(format!("aspm-stray-{}", std::process::id()));
