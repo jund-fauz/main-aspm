@@ -24,7 +24,8 @@ untuk semua repo di `internal-tools/notes/gotchas.md`.
 | [0002](decisions/0002-author-edit-di-editor-google.md) | Author untuk edit langsung di editor Google dipilih manual, per commit | Diterima, belum dikerjakan |
 | [0003](decisions/0003-blame-di-webstorm.md) | Blame hanya di WebStorm, username dari email, ID akun Google sebagai kunci | Diterima, belum dikerjakan |
 | [0004](decisions/0004-run-lewat-server-ditunda.md) | Run function lewat server (`scripts.run`) ditunda | Ditunda |
-| [0005](decisions/0005-stack-dan-letak-server.md) | Stack server (Hono atau Elysia) dan letak repo-nya | Usulan, menunggu keputusan |
+| [0005](decisions/0005-stack-dan-letak-server.md) | Stack server: TypeScript + Hono di Cloudflare Workers; repo ikut seamlink | Diterima, belum dikerjakan |
+| [0006](decisions/0006-monorepo-aspm.md) | Menyatukan repo ASPM menjadi satu monorepo seperti seamlink | Diterima, belum dijalankan |
 
 ## Rancangan (briefs)
 

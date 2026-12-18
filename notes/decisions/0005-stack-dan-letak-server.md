@@ -1,7 +1,7 @@
 # 0005. Stack server dan letak repo-nya
 
 - Tanggal: 2026-12-18
-- Status: Usulan, menunggu keputusan pengguna.
+- Status: Diterima 2026-12-18: Hono, dan repo mengikuti seamlink (monorepo, lihat [0006](0006-monorepo-aspm.md)). Belum dikerjakan.
 
 ## Konteks
 
@@ -34,4 +34,14 @@ Data: D1 untuk commit, user, dan audit; R2 (atau D1 untuk file kecil) untuk isi 
 
 ## Keputusan
 
-Belum. Ganti status dan isi bagian ini (atau buat keputusan baru) setelah pengguna memilih.
+1. **TypeScript + Hono + Cloudflare Workers**, sama seperti `seamlink-relay`: bun sebagai package
+   manager, tes Vitest di workerd, deploy dengan wrangler, versi dependensi dipin (aturan pin versi
+   ikut seamlink). D1 untuk commit/user/audit, R2 (atau D1 untuk file kecil) untuk isi snapshot.
+2. **Letak repo ikut seamlink**: server menjadi folder `aspm-server/` di dalam monorepo ASPM
+   ([0006](0006-monorepo-aspm.md)), seperti `seamlink-relay/` di monorepo seamlink.
+
+## Alternatif yang ditolak
+
+- **Elysia.** Keunggulan Eden tidak terpakai (client Java dan Rust), dukungan Workers lebih terbatas,
+  dan tidak bisa memakai ulang tooling `seamlink-relay`.
+- **Repo server terpisah.** Perubahan protokol menyentuh app, plugin, ekstensi, dan server sekaligus.
