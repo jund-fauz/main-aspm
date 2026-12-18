@@ -121,6 +121,14 @@ struct RunDialog {
     reload: bool,
 }
 
+/// A run sent to Chrome that hasn't reported its result yet.
+struct ActiveRun {
+    label: String,
+    client_id: u64,
+    script_id: String,
+    stopping: bool,
+}
+
 /// Function execution queued to run immediately after a `clasp push` succeeds.
 #[derive(Clone)]
 pub(crate) struct PendingRun {
@@ -183,6 +191,7 @@ pub(crate) enum Msg {
     EditProject(usize),
     PushProject(usize),
     OpenRunProject(usize),
+    StopProject(usize),
     OpenWebStorm(usize),
     TogglePin(usize),
 
@@ -232,7 +241,7 @@ pub(crate) struct AspmApp {
     bridge: Option<Bridge>,
     bridge_status: (String, Color),
     chrome_clients: usize,
-    pending_runs: HashMap<String, (String, u64)>, // request id -> (label, client id)
+    pending_runs: HashMap<String, ActiveRun>, // request id -> run in progress
     cloning: HashSet<String>,                     // paths of projects being re-cloned
     generation: u64,
     archive_generation: u64,
@@ -394,6 +403,13 @@ impl Component for AspmApp {
             Msg::OpenRunProject(i) => {
                 if i < self.projects.len() {
                     self.open_run_dialog(i);
+                }
+            }
+            Msg::StopProject(i) => {
+                if let Some(script_id) = self.projects.get(i).map(|p| p.id.clone()) {
+                    if let Err(body) = self.stop_run(&script_id) {
+                        self.messages.push_back(("Stop".into(), body));
+                    }
                 }
             }
             Msg::OpenWebStorm(i) => {
@@ -792,6 +808,8 @@ impl AspmApp {
             "projects": self.projects,
             "settings": self.settings,
             "cloning": self.cloning.iter().collect::<Vec<_>>(),
+            "running": self.pending_runs.values().map(|r| &r.script_id).collect::<HashSet<_>>(),
+            "stopping": self.pending_runs.values().filter(|r| r.stopping).map(|r| &r.script_id).collect::<HashSet<_>>(),
             "chromeCount": self.chrome_clients,
             "bridgeStatus": self.bridge_status.0,
             "defaultDir": util::default_dir().to_string_lossy(),
@@ -1014,6 +1032,20 @@ impl AspmApp {
                         reply(self, true, None);
                     }
                     Err((_, body)) => reply(self, false, Some(&body)),
+                }
+            }
+            "stop" => {
+                let Some(i) = self.find_project_index(
+                    msg["id"].as_str().unwrap_or(""),
+                    msg["path"].as_str().unwrap_or(""),
+                ) else {
+                    reply(self, false, Some("Project not found in ASPM."));
+                    return;
+                };
+                let script_id = self.projects[i].id.clone();
+                match self.stop_run(&script_id) {
+                    Ok(()) => reply(self, true, None),
+                    Err(body) => reply(self, false, Some(&body)),
                 }
             }
             "toggle_pin" => {
@@ -1742,6 +1774,14 @@ impl AspmApp {
             .children((name_block.grid_column(0), path_block));
 
         let clone_label = if cloning { "Cloning..." } else { "Clone Ulang" };
+        let runs: Vec<&ActiveRun> =
+            self.pending_runs.values().filter(|r| r.script_id == project.id).collect();
+        let stopping = !runs.is_empty() && runs.iter().all(|r| r.stopping);
+        let stop_tip = if runs.is_empty() {
+            "Stop a function running in this project's editor tab in Chrome"
+        } else {
+            "Stop the running function"
+        };
         let archive_tip = if project.pinned {
             "Pinned scripts cannot be archived"
         } else if cloning {
@@ -1800,7 +1840,17 @@ impl AspmApp {
                     true,
                     on_click(context, move || Msg::OpenRunProject(i)),
                 )
-                .content("Run"),
+                .content(if runs.is_empty() { "Run" } else { "Running..." }),
+                colored_btn(
+                    RED,
+                    RED_HOVER,
+                    RED_PRESS,
+                    Some(52.0),
+                    !stopping,
+                    on_click(context, move || Msg::StopProject(i)),
+                )
+                .content(if stopping { "Stopping..." } else { "Stop" })
+                .tooltip(stop_tip),
                 colored_btn(
                     WEBSTORM,
                     WEBSTORM_HOVER,
@@ -2852,8 +2902,45 @@ impl AspmApp {
         }
         let where_ = if target.has_tab { "in its open tab" } else { "(opening the editor tab)" };
         self.notifier.log(format!("\n> Running {label} in Chrome {where_}..."));
-        self.pending_runs.insert(request_id, (label, target.client_id));
+        self.pending_runs.insert(
+            request_id,
+            ActiveRun { label, client_id: target.client_id, script_id: project.id.clone(), stopping: false },
+        );
+        self.broadcast_state();
         Ok(())
+    }
+
+    /// Asks Chrome to stop the project's runs. With none tracked (e.g. started before ASPM
+    /// restarted, or by hand in the editor), every Chrome presses Stop in that project's tabs.
+    fn stop_run(&mut self, script_id: &str) -> Result<(), String> {
+        let Some(bridge) = self.bridge.clone() else {
+            return Err(NO_CHROME_ERROR.into());
+        };
+        let mut sent = 0;
+        for (id, run) in self.pending_runs.iter_mut().filter(|(_, r)| r.script_id == script_id) {
+            if bridge.send_to_client(run.client_id, &json!({"type": "stop", "id": id, "scriptId": script_id})) {
+                run.stopping = true;
+                sent += 1;
+                self.notifier.log(format!("[{}] Stopping...", run.label));
+            }
+        }
+        if sent == 0 {
+            if bridge.broadcast(&json!({"type": "stop", "scriptId": script_id})) == 0 {
+                return Err(NO_CHROME_ERROR.into());
+            }
+            let name = self.project_name(script_id);
+            self.notifier.log(format!("\n> Stopping the running function of {name} in Chrome..."));
+        }
+        self.broadcast_state();
+        Ok(())
+    }
+
+    fn project_name(&self, script_id: &str) -> String {
+        self.projects
+            .iter()
+            .find(|p| p.id == script_id)
+            .map(|p| util::format_name_from_path(&p.path))
+            .unwrap_or_else(|| script_id.to_string())
     }
 
     fn run_function(
@@ -2883,13 +2970,15 @@ impl AspmApp {
         let lost: Vec<String> = self
             .pending_runs
             .iter()
-            .filter(|(_, (_, c))| !ids.contains(c))
+            .filter(|(_, r)| !ids.contains(&r.client_id))
             .map(|(k, _)| k.clone())
             .collect();
         for id in lost {
-            if let Some((label, _)) = self.pending_runs.remove(&id) {
-                self.notifier
-                    .log(format!("FAILED: {label}: Chrome disconnected before reporting a result."));
+            if let Some(run) = self.pending_runs.remove(&id) {
+                self.notifier.log(format!(
+                    "FAILED: {}: Chrome disconnected before reporting a result.",
+                    run.label
+                ));
             }
         }
         self.broadcast_state();
@@ -2906,20 +2995,18 @@ impl AspmApp {
         if msg["type"] == "refreshed" {
             let count = msg["count"].as_u64().unwrap_or(0);
             if count > 0 {
-                let script_id = msg["scriptId"].as_str().unwrap_or("");
-                let name = self
-                    .projects
-                    .iter()
-                    .find(|p| p.id == script_id)
-                    .map(|p| util::format_name_from_path(&p.path))
-                    .unwrap_or_else(|| script_id.to_string());
+                let name = self.project_name(msg["scriptId"].as_str().unwrap_or(""));
                 let tabs = if count == 1 { "tab" } else { "tabs" };
                 self.notifier.log(format!("[{name}] Reloaded {count} editor {tabs} in Chrome"));
             }
             return;
         }
+        if msg["type"] == "stop_result" {
+            self.on_stop_result(msg);
+            return;
+        }
         let id = msg["id"].as_str().unwrap_or("");
-        let Some((label, _)) = self.pending_runs.get(id).cloned() else {
+        let Some(label) = self.pending_runs.get(id).map(|r| r.label.clone()) else {
             return;
         };
         let text = |key: &str| msg[key].as_str().unwrap_or("").to_string();
@@ -2963,6 +3050,7 @@ impl AspmApp {
             },
             Some("result") => {
                 self.pending_runs.remove(id);
+                self.broadcast_state();
                 for row in msg["logs"].as_array().into_iter().flatten() {
                     let field = |k: &str| row[k].as_str().unwrap_or("").to_string();
                     self.notifier.log(format!(
@@ -2975,6 +3063,11 @@ impl AspmApp {
                 let status = text("status");
                 if status == "completed" {
                     self.notifier.log(format!("SUCCESS: {label} completed."));
+                } else if status == "stopped" {
+                    let detail = text("message");
+                    let detail =
+                        if detail.is_empty() { String::new() } else { format!(" - {detail}") };
+                    self.notifier.log(format!("STOPPED: {label}{detail}"));
                 } else {
                     let reason = match status.as_str() {
                         "no_tab" => "the project isn't open in Chrome",
@@ -2992,6 +3085,30 @@ impl AspmApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_stop_result(&mut self, msg: &Value) {
+        let script_id = msg["scriptId"].as_str().unwrap_or("");
+        let id = msg["id"].as_str().unwrap_or("");
+        let status = msg["status"].as_str().unwrap_or("");
+        let detail = msg["message"].as_str().unwrap_or("");
+        let label = match self.pending_runs.get(id) {
+            Some(run) => run.label.clone(),
+            None => self.project_name(script_id),
+        };
+        match status {
+            "stopping" => self.notifier.log(format!("[{label}] {detail}")),
+            // Every Chrome answers an untracked stop; only the one with an open tab matters
+            "not_running" if id.is_empty() => {}
+            _ => {
+                if let Some(run) = self.pending_runs.get_mut(id) {
+                    run.stopping = false;
+                }
+                let detail = if detail.is_empty() { status } else { detail };
+                self.notifier.log(format!("STOP FAILED: {label}: {detail}"));
+                self.broadcast_state();
+            }
         }
     }
 

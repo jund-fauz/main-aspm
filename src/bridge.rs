@@ -102,6 +102,12 @@ impl Bridge {
         self.clients.lock().unwrap().iter().filter(|c| c.outbox.send(text.clone()).is_ok()).count()
     }
 
+    /// Sends to one Chrome by id; false if it is gone.
+    pub fn send_to_client(&self, client_id: u64, msg: &Value) -> bool {
+        let clients = self.clients.lock().unwrap();
+        clients.iter().find(|c| c.id == client_id).is_some_and(|c| c.outbox.send(msg.to_string()).is_ok())
+    }
+
     fn client_ids(&self) -> Vec<u64> {
         self.clients.lock().unwrap().iter().map(|c| c.id).collect()
     }
