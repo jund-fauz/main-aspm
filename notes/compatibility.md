@@ -100,3 +100,4 @@ Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.4.0, plugin 1.5.0, ekstensi be
 | Handshake versi (peringatan update) | 2.8.0 | 1.8.0 | 1.4.0 |
 | Versi publik di handshake (`*PublicVersion`) | 2.10.0 | 1.10.0 | 1.5.0 |
 | Merge tool 3 panel, Abort Merge, Use Local / Use Google (`merge_tool`) | 2.9.0 | 1.9.0 | – |
+| Banner konflik di atas file (Resolve / Use Local / Use Google / Abort), hanya plugin | 2.9.0 (`merge_tool`) | 1.11.0 | – |
