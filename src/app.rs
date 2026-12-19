@@ -311,6 +311,7 @@ struct SettingsDialog {
     auto_archive_days: String,
     auto_delete_archived_enabled: bool,
     auto_delete_archived_days: String,
+    project_dir: String,
 }
 
 /// First-run steps that get clasp installed and logged in.
@@ -387,6 +388,7 @@ pub(crate) enum Msg {
     SettingsAutoArchiveDaysChanged(String),
     SettingsAutoDeleteToggled(bool),
     SettingsAutoDeleteDaysChanged(String),
+    SettingsProjectDirChanged(String),
     SettingsResetDefault,
     SettingsDialogClosed(ContentDialogResult),
 
@@ -596,6 +598,7 @@ impl Component for AspmApp {
                         .auto_delete_archived_days
                         .max(1)
                         .to_string(),
+                    project_dir: self.settings.project_dir().to_string_lossy().into_owned(),
                 });
             }
             Msg::ClearLog => self.log.clear(),
@@ -668,16 +671,18 @@ impl Component for AspmApp {
             }
             Msg::ProjectFetchInfo => self.fetch_info(),
             Msg::ProjectTitleChanged(val) => {
+                let dir = self.settings.project_dir();
                 if let Some(d) = self.project_dialog.as_mut() {
                     d.title = val;
-                    update_path(d);
+                    update_path(d, &dir);
                 }
             }
             Msg::ProjectVersionSelected(idx) => {
+                let dir = self.settings.project_dir();
                 if let (Some(d), Some(idx)) = (self.project_dialog.as_mut(), idx) {
                     if let Some(v) = d.versions.get(idx).cloned() {
                         d.version = v;
-                        update_path(d);
+                        update_path(d, &dir);
                     }
                 }
             }
@@ -767,8 +772,14 @@ impl Component for AspmApp {
                     d.auto_delete_archived_days = val;
                 }
             }
+            Msg::SettingsProjectDirChanged(val) => {
+                if let Some(d) = self.settings_dialog.as_mut() {
+                    d.project_dir = val;
+                }
+            }
             Msg::SettingsResetDefault => {
                 if let Some(d) = self.settings_dialog.as_mut() {
+                    d.project_dir = util::default_dir().to_string_lossy().into_owned();
                     d.preserved = DEFAULT_PRESERVED.iter().map(|s| s.to_string()).collect();
                     d.new_entry.clear();
                     d.entry_error = None;
@@ -1076,7 +1087,7 @@ impl AspmApp {
             }
             AppEvent::Searched { generation, result } => self.on_searched(generation, result),
             AppEvent::PeerFetched { peer_id, req_id, script_id, title, versions } => {
-                let suggested_path = suggested_project_path(&title, "latest");
+                let suggested_path = suggested_project_path(&self.settings.project_dir(), &title, "latest");
                 self.send_peer(
                     peer_id,
                     &json!({
@@ -1192,7 +1203,7 @@ impl AspmApp {
             "stopping": self.pending_runs.values().filter(|r| r.stopping).map(|r| &r.script_id).collect::<HashSet<_>>(),
             "chromeCount": self.chrome_clients,
             "bridgeStatus": self.bridge_status.0,
-            "defaultDir": util::default_dir().to_string_lossy(),
+            "defaultDir": self.settings.project_dir().to_string_lossy(),
             "defaultPreserved": DEFAULT_PRESERVED,
             "defaultAutoArchiveDays": DEFAULT_AUTO_ARCHIVE_DAYS,
             "defaultArchiveDeleteDays": DEFAULT_ARCHIVE_DELETE_DAYS,
@@ -1575,7 +1586,7 @@ impl AspmApp {
             "suggest_path" => {
                 let title = msg["title"].as_str().unwrap_or("");
                 let version = msg["version"].as_str().unwrap_or("latest");
-                let path = suggested_project_path(title, version);
+                let path = suggested_project_path(&self.settings.project_dir(), title, version);
                 self.send_peer(
                     peer_id,
                     &json!({"type": "suggested_path", "reqId": req_id, "path": path}),
@@ -1588,7 +1599,7 @@ impl AspmApp {
                 let version = msg["version"].as_str().unwrap_or("latest").trim().to_string();
                 let version = if version.is_empty() { "latest".into() } else { version };
                 if path.is_empty() && !title.is_empty() {
-                    path = suggested_project_path(title, &version);
+                    path = suggested_project_path(&self.settings.project_dir(), title, &version);
                 }
                 if id.is_empty() || path.is_empty() {
                     reply(self, false, Some("Script ID and local path are required."));
@@ -1681,12 +1692,23 @@ impl AspmApp {
                     );
                     return;
                 }
+                let project_dir = match s["project_dir"].as_str() {
+                    Some(raw) => match config::sanitize_project_dir(raw) {
+                        Ok(dir) => dir,
+                        Err(e) => {
+                            reply(self, false, Some(&e));
+                            return;
+                        }
+                    },
+                    None => self.settings.project_dir.clone(),
+                };
                 let new_settings = Settings {
                     preserved: entries,
                     auto_archive_enabled,
                     auto_archive_days: auto_archive_days.max(1),
                     auto_delete_archived_enabled,
                     auto_delete_archived_days: auto_delete_archived_days.max(1),
+                    project_dir,
                 };
                 match config::save_settings(&new_settings) {
                     Ok(()) => {
@@ -2707,6 +2729,11 @@ impl AspmApp {
                     .vertical_alignment(VerticalAlignment::Center),
             ));
 
+        let project_dir_box = TextBox::new()
+            .text(&d.project_dir)
+            .placeholder_text(util::default_dir().to_string_lossy().into_owned())
+            .on_text_changed(context.callback(Msg::SettingsProjectDirChanged));
+
         ContentDialog::new()
             .is_open(open)
             .title("Settings")
@@ -2714,6 +2741,19 @@ impl AspmApp {
             .close_button_text("Cancel")
             .on_closed(context.callback(Msg::SettingsDialogClosed))
             .content(StackPanel::new().spacing(8.0).min_width(440.0).children((
+                TextBlock::new()
+                    .text("Project folder")
+                    .font_weight(FontWeight::SEMI_BOLD),
+                project_dir_box,
+                TextBlock::new()
+                    .text(r"Add Project creates new projects inside this folder. Empty = default: D:\PROGRAM\@App-Script, or Documents\Apps Script when there is no drive D:.")
+                    .font_size(12.0)
+                    .foreground(self.muted_color())
+                    .text_wrapping(TextWrapping::Wrap),
+                Rectangle::new()
+                    .height(1.0)
+                    .fill(self.divider_color())
+                    .margin(Thickness::xy(0.0, 4.0)),
                 TextBlock::new()
                     .text("Files/folders to keep on Pull")
                     .font_weight(FontWeight::SEMI_BOLD),
@@ -3772,6 +3812,7 @@ impl AspmApp {
             .and_then(|d| d.index)
             .and_then(|i| self.projects.get(i))
             .map(|p| p.version.clone());
+        let dir = self.settings.project_dir();
         let Some(d) = self.project_dialog.as_mut().filter(|d| d.generation == generation) else {
             return;
         };
@@ -3785,7 +3826,7 @@ impl AspmApp {
         if d.keep_saved_path {
             d.keep_saved_path = false; // keep the stored path on the first load of an edit
         } else {
-            update_path(d);
+            update_path(d, &dir);
         }
     }
 
@@ -3838,7 +3879,9 @@ impl AspmApp {
         }
         self.projects.push(Project {
             id: script.id.clone(),
-            path: util::default_dir()
+            path: self
+                .settings
+                .project_dir()
                 .join(util::to_kebab_case(&script.name))
                 .to_string_lossy()
                 .into_owned(),
@@ -3919,12 +3962,20 @@ impl AspmApp {
                 return;
             }
         };
+        let project_dir = match config::sanitize_project_dir(&d.project_dir) {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.messages.push_back(("Error".into(), e));
+                return;
+            }
+        };
         let new_settings = Settings {
             preserved: entries,
             auto_archive_enabled: d.auto_archive_enabled,
             auto_archive_days: days,
             auto_delete_archived_enabled: d.auto_delete_archived_enabled,
             auto_delete_archived_days: delete_days,
+            project_dir,
         };
         match config::save_settings(&new_settings) {
             Ok(()) => {
@@ -4434,7 +4485,7 @@ fn purge_expired_archived_projects(
     (removed_names, changed)
 }
 
-fn suggested_project_path(title: &str, version: &str) -> String {
+fn suggested_project_path(dir: &Path, title: &str, version: &str) -> String {
     if title.trim().is_empty() {
         return String::new();
     }
@@ -4442,7 +4493,7 @@ fn suggested_project_path(title: &str, version: &str) -> String {
     if !version.is_empty() && version != "latest" {
         folder.push_str(&format!("-v{version}"));
     }
-    util::default_dir().join(folder).to_string_lossy().into_owned()
+    dir.join(folder).to_string_lossy().into_owned()
 }
 
 fn log_tail(text: &str, max_bytes: usize) -> &str {
@@ -4456,8 +4507,8 @@ fn log_tail(text: &str, max_bytes: usize) -> &str {
     &text[start..]
 }
 
-fn update_path(d: &mut ProjectDialog) {
-    let suggested = suggested_project_path(&d.title, &d.version);
+fn update_path(d: &mut ProjectDialog, dir: &Path) {
+    let suggested = suggested_project_path(dir, &d.title, &d.version);
     if !suggested.is_empty() {
         d.path = suggested;
     }

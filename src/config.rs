@@ -2,7 +2,7 @@
 
 use crate::clean::normalize_entry;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PRESERVED: [&str; 5] = [".idea", ".gitignore", "global.d.ts", "index.d.ts", "tsconfig.json"];
 pub const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 14;
@@ -100,6 +100,37 @@ pub struct Settings {
     pub auto_delete_archived_enabled: bool,
     #[serde(default = "default_archive_delete_days")]
     pub auto_delete_archived_days: u32,
+    /// Parent folder for new projects; empty means [`crate::util::default_dir`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_dir: String,
+}
+
+impl Settings {
+    /// Folder that Add Project puts new projects in.
+    pub fn project_dir(&self) -> PathBuf {
+        effective_project_dir(&self.project_dir)
+    }
+}
+
+fn effective_project_dir(raw: &str) -> PathBuf {
+    match raw.trim() {
+        "" => crate::util::default_dir(),
+        dir => PathBuf::from(dir),
+    }
+}
+
+/// Cleans a project folder typed in Settings: empty or the automatic default become "" (follow the default).
+pub fn sanitize_project_dir(raw: &str) -> Result<String, String> {
+    let dir = raw.trim().trim_end_matches(['\\', '/']);
+    // "D:" alone means the current folder on D:, so keep the root's backslash.
+    let dir = if dir.len() == 2 && dir.ends_with(':') { format!("{dir}\\") } else { dir.to_string() };
+    if dir.is_empty() || Path::new(&dir) == crate::util::default_dir() {
+        return Ok(String::new());
+    }
+    if !Path::new(&dir).is_absolute() {
+        return Err(format!("Project folder must be a full path, e.g. D:\\Projects (got \"{dir}\")."));
+    }
+    Ok(dir)
 }
 
 impl Default for Settings {
@@ -110,6 +141,7 @@ impl Default for Settings {
             auto_archive_days: DEFAULT_AUTO_ARCHIVE_DAYS,
             auto_delete_archived_enabled: true,
             auto_delete_archived_days: DEFAULT_ARCHIVE_DELETE_DAYS,
+            project_dir: String::new(),
         }
     }
 }
@@ -210,6 +242,24 @@ mod tests {
         assert_eq!(settings.auto_archive_days, DEFAULT_AUTO_ARCHIVE_DAYS);
         assert!(settings.auto_delete_archived_enabled);
         assert_eq!(settings.auto_delete_archived_days, DEFAULT_ARCHIVE_DELETE_DAYS);
+        assert_eq!(settings.project_dir, "");
+        assert_eq!(settings.project_dir(), crate::util::default_dir());
+    }
+
+    #[test]
+    fn custom_project_dir_is_used_as_is() {
+        assert_eq!(effective_project_dir(r" E:\Scripts "), PathBuf::from(r"E:\Scripts"));
+        assert_eq!(effective_project_dir("  "), crate::util::default_dir());
+    }
+
+    #[test]
+    fn sanitize_project_dir_rules() {
+        assert_eq!(sanitize_project_dir("  ").unwrap(), "");
+        let default = crate::util::default_dir().to_string_lossy().into_owned();
+        assert_eq!(sanitize_project_dir(&format!("{default}\\")).unwrap(), "");
+        assert_eq!(sanitize_project_dir(r"E:\Scripts\").unwrap(), r"E:\Scripts");
+        assert_eq!(sanitize_project_dir("E:").unwrap(), r"E:\");
+        assert!(sanitize_project_dir(r"Scripts\here").is_err());
     }
 
     #[test]
@@ -220,6 +270,7 @@ mod tests {
             auto_archive_days: 30,
             auto_delete_archived_enabled: true,
             auto_delete_archived_days: 60,
+            project_dir: r"E:\Scripts".into(),
         };
         let json = serde_json::to_string(&settings).unwrap();
         let parsed: Settings = serde_json::from_str(&json).unwrap();
