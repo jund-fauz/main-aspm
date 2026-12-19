@@ -64,9 +64,23 @@ pub fn settings_file() -> PathBuf {
 
 pub fn load_projects() -> Vec<Project> {
     match std::fs::read(config_file()) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(bytes) => dedup_projects(serde_json::from_slice(&bytes).unwrap_or_default()),
         Err(_) => Vec::new(),
     }
+}
+
+/// Drops later entries with the same id and path, keeping the first one.
+///
+/// The UI keys each project row by `id:path`; two equal keys crash WinUI at startup
+/// (0xC000027B in Microsoft.UI.Xaml.dll). Config files written by older versions can hold such duplicates.
+fn dedup_projects(projects: Vec<Project>) -> Vec<Project> {
+    let mut out: Vec<Project> = Vec::with_capacity(projects.len());
+    for project in projects {
+        if !out.iter().any(|p| p.id == project.id && p.path == project.path) {
+            out.push(project);
+        }
+    }
+    out
 }
 
 pub fn save_projects(projects: &[Project]) -> std::io::Result<()> {
@@ -153,6 +167,20 @@ mod tests {
         assert_eq!(projects[0].archived_at, None);
         assert!(!projects[0].pinned);
         assert_eq!(projects[0].last_touched, None);
+    }
+
+    #[test]
+    fn duplicate_projects_are_dropped_on_load() {
+        let raw = r#"[
+            {"id":"a","path":"D:\\p\\one","pinned":true},
+            {"id":"b","path":"D:\\p\\two"},
+            {"id":"a","path":"D:\\p\\one"},
+            {"id":"a","path":"D:\\p\\other"}
+        ]"#;
+        let projects = dedup_projects(serde_json::from_str(raw).unwrap());
+        let keys: Vec<_> = projects.iter().map(|p| format!("{}:{}", p.id, p.path)).collect();
+        assert_eq!(keys, vec![r"a:D:\p\one", r"b:D:\p\two", r"a:D:\p\other"]);
+        assert!(projects[0].pinned, "the first entry wins");
     }
 
     #[test]
