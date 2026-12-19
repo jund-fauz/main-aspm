@@ -5,13 +5,21 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-/// Folder suggested for new projects: `Documents\Apps Script` in the user's profile.
+/// Default folder for new projects: `D:\PROGRAM\@App-Script`, or `Documents\Apps Script`
+/// in the user's profile when there is no drive D:.
 pub fn default_dir() -> PathBuf {
-    default_dir_in(std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default())
+    default_dir_in(
+        Path::new(r"D:\").is_dir(),
+        std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default(),
+    )
 }
 
-fn default_dir_in(home: PathBuf) -> PathBuf {
-    home.join("Documents").join("Apps Script")
+fn default_dir_in(has_drive_d: bool, home: PathBuf) -> PathBuf {
+    if has_drive_d {
+        PathBuf::from(r"D:\PROGRAM\@App-Script")
+    } else {
+        home.join("Documents").join("Apps Script")
+    }
 }
 
 /// "Spreadsheet's Cell Manipulation" -> "spreadsheets-cell-manipulation"
@@ -281,9 +289,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_dir_is_inside_the_user_profile() {
+    fn default_dir_prefers_drive_d() {
         assert_eq!(
-            default_dir_in(PathBuf::from(r"C:\Users\me")),
+            default_dir_in(true, PathBuf::from(r"C:\Users\me")),
+            PathBuf::from(r"D:\PROGRAM\@App-Script")
+        );
+    }
+
+    #[test]
+    fn default_dir_falls_back_to_documents_without_drive_d() {
+        assert_eq!(
+            default_dir_in(false, PathBuf::from(r"C:\Users\me")),
             PathBuf::from(r"C:\Users\me\Documents\Apps Script")
         );
     }
