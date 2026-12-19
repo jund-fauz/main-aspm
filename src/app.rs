@@ -434,6 +434,8 @@ pub(crate) struct AspmApp {
     color_scheme: ColorScheme,
     pinned_expanded: bool,
     archived_expanded: bool,
+    /// Bumped whenever a dialog closes, so every ContentDialog is rebuilt (see `dialogs_view`)
+    dialog_serial: u64,
     project_dialog: Option<ProjectDialog>,
     settings_dialog: Option<SettingsDialog>,
     run_dialog: Option<RunDialog>,
@@ -509,6 +511,7 @@ impl Component for AspmApp {
             color_scheme: ColorScheme::Light,
             pinned_expanded: true,
             archived_expanded: false,
+            dialog_serial: 0,
             project_dialog: None,
             settings_dialog: None,
             run_dialog: None,
@@ -541,6 +544,22 @@ impl Component for AspmApp {
     }
 
     fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
+        if matches!(
+            message,
+            Msg::ProjectDialogClosed(_)
+                | Msg::SearchMatchClosed(_)
+                | Msg::SettingsDialogClosed(_)
+                | Msg::RunDialogClosed(_)
+                | Msg::DiffDialogClosed(_)
+                | Msg::DeleteConfirmClosed(_)
+                | Msg::CloneConflictClosed(_)
+                | Msg::PushPromptClosed(_)
+                | Msg::SyncPromptClosed(_)
+                | Msg::MessageClosed
+                | Msg::OnboardingClosed(_)
+        ) {
+            self.dialog_serial += 1;
+        }
         match message {
             Msg::BgBatch(batch) => {
                 for ev in batch {
@@ -891,7 +910,24 @@ impl Component for AspmApp {
                 self.project_list_view(context),
                 self.controls_view(context),
                 self.log_view(context),
-                // Native WinUI 3 ContentDialogs (controlled via priority-based single `is_open`)
+                self.dialogs_view(context, active_modal),
+            ))
+    }
+}
+
+impl AspmApp {
+    /// Native WinUI 3 ContentDialogs (controlled via priority-based single `is_open`).
+    ///
+    /// windows-reactor only shows a ContentDialog when `is_open` changes from false to true, and a
+    /// dialog the user closed still counts as open. A dialog that has to come back right after
+    /// closing (the next queued message or Pull conflict, or a dialog whose state outlives its
+    /// close) would then stay hidden, and every dialog below it in priority stays blocked: Add
+    /// Project and Settings do nothing. Keying the dialogs by `dialog_serial` builds them anew
+    /// after each close, so whatever is open in the state is shown again.
+    fn dialogs_view(&self, context: &ViewContext<Self>, active_modal: ActiveModal) -> View {
+        Grid::new().keyed_children([KeyedView::new(
+            format!("dialogs:{}", self.dialog_serial),
+            Grid::new().children((
                 self.message_dialog_view(context, active_modal == ActiveModal::Message),
                 self.onboarding_dialog_view(context, active_modal == ActiveModal::Onboarding),
                 self.push_prompt_dialog_view(context, active_modal == ActiveModal::PushPrompt),
@@ -903,7 +939,8 @@ impl Component for AspmApp {
                 self.settings_dialog_view(context, active_modal == ActiveModal::Settings),
                 self.run_dialog_view(context, active_modal == ActiveModal::Run),
                 self.diff_dialog_view(context, active_modal == ActiveModal::Diff),
-            ))
+            )),
+        )])
     }
 }
 
