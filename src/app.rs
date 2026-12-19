@@ -86,6 +86,8 @@ pub(crate) enum AppEvent {
     PeerDiff { peer_id: u64, req_id: String, result: Result<DiffReport, String> },
     /// The outcome of a sync operation, shown in the Diff dialog when it is open for the project
     SyncNotice { path: String, title: String, text: String, from_peer: bool },
+    /// A run whose push didn't happen (conflicts, skipped or cancelled): runs the code already on Google
+    RunWithoutPush(PendingRun),
 }
 
 /// Git-like operations on a project folder (see `sync.rs`).
@@ -799,7 +801,7 @@ impl Component for AspmApp {
             }
             Msg::DiffOp(op) => {
                 if let Some(project) = self.diff_dialog.as_ref().map(|d| d.project.clone()) {
-                    if let Err(e) = self.start_sync_op(project, op, false) {
+                    if let Err(e) = self.start_sync_op(project, op, false, None) {
                         if let Some(d) = self.diff_dialog.as_mut() {
                             d.notice = Some(e);
                         }
@@ -1018,16 +1020,7 @@ impl AspmApp {
                     bridge.broadcast_to_peers(&json!({"type": "sync_changed", "path": path}));
                 }
                 if let Some(run) = then_run {
-                    if let Err((_, body)) =
-                        self.dispatch_run(&run.project, &run.name, &run.file_hint, run.reload)
-                    {
-                        let label = format!(
-                            "{} > {}()",
-                            util::format_name_from_path(&run.project.path),
-                            run.name
-                        );
-                        self.notifier.log(format!("FAILED: {label}: {body}"));
-                    }
+                    self.dispatch_queued_run(run);
                 } else {
                     self.refresh_editor_tabs(&script_id);
                 }
@@ -1105,7 +1098,26 @@ impl AspmApp {
                     self.messages.push_back((title, text));
                 }
             }
+            AppEvent::RunWithoutPush(run) => self.run_without_push(run),
         }
+    }
+
+    /// Runs a function that was queued behind a push.
+    fn dispatch_queued_run(&mut self, run: PendingRun) {
+        if let Err((_, body)) = self.dispatch_run(&run.project, &run.name, &run.file_hint, run.reload) {
+            let label = format!("{} > {}()", util::format_name_from_path(&run.project.path), run.name);
+            self.notifier.log(format!("FAILED: {label}: {body}"));
+        }
+    }
+
+    /// A run queued behind a push that didn't happen still runs, with the code already on Google.
+    fn run_without_push(&mut self, run: PendingRun) {
+        self.notifier.log(format!(
+            "{} > {}(): local changes not pushed; running the code already on Google.",
+            util::format_name_from_path(&run.project.path),
+            run.name
+        ));
+        self.dispatch_queued_run(run);
     }
 
     fn handle_bridge_event(&mut self, event: BridgeEvent) {
@@ -1282,7 +1294,7 @@ impl AspmApp {
                     reply(self, false, Some("Choose a conflicted file."));
                     return;
                 };
-                match self.start_sync_op(self.projects[i].clone(), op, true) {
+                match self.start_sync_op(self.projects[i].clone(), op, true, None) {
                     Ok(()) => reply(self, true, None),
                     Err(e) => reply(self, false, Some(&e)),
                 }
@@ -3473,7 +3485,15 @@ impl AspmApp {
     }
 
     /// Runs Merge / Stash / Stash Pop / Drop Stash / Discard on a project in the background.
-    fn start_sync_op(&mut self, project: Project, op: SyncOp, from_peer: bool) -> Result<(), String> {
+    /// `then_push`: a push (with its queued run) to continue once a Merge is done; the run goes on
+    /// even when the merge fails or leaves conflicts, with the code already on Google.
+    fn start_sync_op(
+        &mut self,
+        project: Project,
+        op: SyncOp,
+        from_peer: bool,
+        then_push: Option<PushJob>,
+    ) -> Result<(), String> {
         if !Path::new(&project.path).join(".clasp.json").is_file() {
             return Err("No .clasp.json found. Run 'Pull' first.".into());
         }
@@ -3489,15 +3509,44 @@ impl AspmApp {
         let n = self.notifier.clone();
         thread::spawn(move || {
             let title = op.title();
-            let text = match run_sync_op(&project, op, &n) {
-                Ok(text) => text,
+            let (mut text, ok) = match run_sync_op(&project, op, &n) {
+                Ok(text) => (text, true),
                 Err(e) => {
                     let name = util::format_name_from_path(&project.path);
                     n.log(format!("FAILED: {name} {}: {e}", title.to_lowercase()));
-                    e
+                    (e, false)
                 }
             };
+            // Pushes after the merge when it left no conflicts; otherwise runs what Google has
+            let next = then_push.map(|job| {
+                let clean = ok
+                    && sync::read_local(Path::new(&project.path))
+                        .is_ok_and(|local| sync::conflicted_files(&local).is_empty());
+                (job, clean)
+            });
+            if let Some((job, clean)) = &next {
+                if let Some(run) = &job.then_run {
+                    text.push_str(&if *clean {
+                        format!("\n\nPushing, then running {}().", run.name)
+                    } else {
+                        format!(
+                            "\n\nRunning {}() with the code already on Google: your changes are pushed once \
+                             you resolve the merge and push again.",
+                            run.name
+                        )
+                    });
+                }
+            }
             n.send(AppEvent::SyncNotice { path: project.path.clone(), title: title.into(), text, from_peer });
+            match next {
+                Some((job, true)) => push_blocking(&n, job, false),
+                Some((job, false)) => {
+                    if let Some(run) = job.then_run {
+                        n.send(AppEvent::RunWithoutPush(run));
+                    }
+                }
+                None => {}
+            }
             n.send(AppEvent::CloneFinished(project.path));
         });
         Ok(())
@@ -3539,11 +3588,14 @@ impl AspmApp {
                 }
             }
             (SyncPromptKind::RemoteChanged, ContentDialogResult::Primary) => {
-                if prompt.job.as_ref().is_some_and(|j| j.then_run.is_some()) {
-                    self.notifier.log(format!("Run after push of {name} skipped: merge first, then push again."));
-                }
-                if let Err(e) = self.start_sync_op(prompt.project, SyncOp::Merge, false) {
+                // A queued run goes on after the merge: push and run, or run Google's code on conflicts
+                let job = prompt.job.filter(|j| j.then_run.is_some());
+                let run = job.as_ref().and_then(|j| j.then_run.clone());
+                if let Err(e) = self.start_sync_op(prompt.project, SyncOp::Merge, false, job) {
                     self.messages.push_back(("Merge".into(), e));
+                    if let Some(run) = run {
+                        self.run_without_push(run);
+                    }
                 }
             }
             (SyncPromptKind::RemoteChanged, ContentDialogResult::Secondary) => {
@@ -3553,7 +3605,12 @@ impl AspmApp {
                 }
             }
             (SyncPromptKind::LocalChanges, _) => self.notifier.log(format!("Pull of {name} cancelled.")),
-            (SyncPromptKind::RemoteChanged, _) => self.notifier.log(format!("Push of {name} cancelled.")),
+            (SyncPromptKind::RemoteChanged, _) => {
+                self.notifier.log(format!("Push of {name} cancelled."));
+                if let Some(run) = prompt.job.and_then(|j| j.then_run) {
+                    self.run_without_push(run);
+                }
+            }
         }
     }
 
@@ -4167,6 +4224,9 @@ impl AspmApp {
         let n = self.notifier.clone();
         if !yes {
             n.log(format!("Push of {} skipped by user.", job.name));
+            if let Some(run) = job.then_run {
+                self.run_without_push(run);
+            }
             return;
         }
         // The remote was already checked before clasp asked
@@ -4416,9 +4476,16 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
                 format!(
                     "{name} still has merge conflict markers in:\n{files}\n\nResolve them in Diff (Use Local / Use Google, \
                      or the merge tool in WebStorm) or edit the <<<<<<< / ======= / >>>>>>> blocks, then push again. \
-                     Abort Merge puts your files back as they were before the merge."
+                     Abort Merge puts your files back as they were before the merge.{}",
+                    match &job.then_run {
+                        Some(run) => format!("\n\nRunning {}() with the code already on Google.", run.name),
+                        None => String::new(),
+                    }
                 ),
             );
+            if let Some(run) = job.then_run {
+                n.send(AppEvent::RunWithoutPush(run));
+            }
             return;
         }
         if job.remote_check && job.version == "latest" {
