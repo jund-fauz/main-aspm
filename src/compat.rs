@@ -35,14 +35,13 @@ pub const MIN_PLUGIN_VERSION: &str = "1.9.0";
 
 /// The first JetBrains Marketplace release that contains `MIN_PLUGIN_VERSION` (named in warnings
 /// to Marketplace users). None until such a release is planned.
-pub const MIN_PLUGIN_PUBLIC_VERSION: Option<&str> = Some("1.5.0");
+pub const MIN_PLUGIN_PUBLIC_VERSION: Option<&str> = Some("1.6.0");
 
 /// Oldest Chrome extension that understands every message this app sends (run, refresh, stop).
 pub const MIN_EXTENSION_VERSION: &str = "1.2.0";
 
-/// The first Chrome Web Store release that contains `MIN_EXTENSION_VERSION`. None until the
-/// extension's store version is known.
-pub const MIN_EXTENSION_PUBLIC_VERSION: Option<&str> = None;
+/// The first Chrome Web Store release that contains `MIN_EXTENSION_VERSION`.
+pub const MIN_EXTENSION_PUBLIC_VERSION: Option<&str> = Some("1.2.0");
 
 /// Header a plugin sends its private version in, next to `x-aspm-client`.
 pub const CLIENT_VERSION_HEADER: &str = "x-aspm-client-version";
@@ -168,16 +167,18 @@ mod tests {
     fn store_builds_are_told_public_versions() {
         // Compared by private version, named by public version
         let old = plugin_warning(&v(Some("1.8.1"), Some("1.4.0"))).unwrap();
-        assert!(old.contains("(v1.4.0)") && old.contains("(v1.5.0)"), "{old}");
-        assert!(plugin_warning(&v(Some(MIN_PLUGIN_VERSION), Some("1.5.0"))).is_none());
+        assert!(old.contains("(v1.4.0)") && old.contains("(v1.6.0)"), "{old}");
+        assert!(plugin_warning(&v(Some(MIN_PLUGIN_VERSION), Some("1.6.0"))).is_none());
         // Local builds keep private versions
         let local = plugin_warning(&v(Some("1.8.1"), None)).unwrap();
         assert!(local.contains("(v1.8.1)") && local.contains(&format!("(v{MIN_PLUGIN_VERSION})")), "{local}");
         // Clients too old to report a version: most likely from the store
-        assert!(plugin_warning(&v(None, None)).unwrap().contains("(v1.5.0)"));
+        assert!(plugin_warning(&v(None, None)).unwrap().contains("(v1.6.0)"));
+        let ext = extension_warning(&v(Some("1.1.3"), Some("1.1.3"))).unwrap();
+        assert!(ext.contains("(v1.1.3)") && ext.contains("(v1.2.0)"), "{ext}");
         // No public minimum known yet
-        let ext = extension_warning(&v(Some("1.1.0"), Some("1.0.0"))).unwrap();
-        assert!(ext.contains("(v1.0.0)") && ext.contains("(the latest release)"), "{ext}");
+        let (_, min) = v(Some("1.1.0"), Some("1.0.0")).describe("1.2.0", None, "unknown");
+        assert_eq!(min, "the latest release");
         // Blank strings are no version
         assert_eq!(ClientVersion::new(Some(" "), Some("")), ClientVersion::default());
     }

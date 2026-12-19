@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "aspm"
-version = "2.12.0"
+version = "2.12.1"
 dependencies = [
  "chrono",
  "embed-resource",

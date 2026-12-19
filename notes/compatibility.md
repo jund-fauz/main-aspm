@@ -85,10 +85,15 @@ rilis berikutnya, lalu periksa pasangan publik di semua minimum (langkah 5 di at
 | Sisi | Publik | Private | Catatan |
 |---|---|---|---|
 | App (Microsoft Store) | 2.3.0 | 2.3.0 | Sebelum ada pemisahan versi |
+| App (Microsoft Store) | 2.4.0 | 2.6.0 (`cf6f5b7`) | Di-submit 2026-12-20, menunggu sertifikasi. Tanpa Pull/Diff/Merge dan tanpa handshake |
 | Plugin (JetBrains Marketplace) | 1.4.0 | 1.4.0 | Sebelum ada pemisahan versi |
-| Ekstensi (Chrome Web Store) | ? | ? | Belum disetujui; versi yang di-submit belum diketahui |
+| Plugin (JetBrains Marketplace) | 1.5.0 | 1.6.0 (`fb7f239`) | Di-upload 2026-12-20, menunggu review. Tanpa Diff dan tanpa handshake |
+| Ekstensi (Chrome Web Store) | 1.1.3 | 1.1.3 | Sebelum ada pemisahan versi |
+| Ekstensi (Chrome Web Store) | 1.2.0 | 1.3.0 (`9c4d15d`) | Di-submit 2026-12-20, menunggu review. Punya Stop; mengirim 1.2.0 sebagai versi private |
 
-Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.4.0, plugin 1.5.0, ekstensi belum diisi.
+Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.5.0, plugin 1.6.0, ekstensi 1.3.0.
+Rilis app 2.5.0 dan plugin 1.6.0 wajib membawa Diff, merge tool dan handshake, karena pasangan publik
+di semua minimum menunjuk ke sana.
 
 ## Riwayat fitur lintas sisi
 
