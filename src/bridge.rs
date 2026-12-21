@@ -3,12 +3,11 @@
 //! The extension's service worker connects to ws://127.0.0.1:PORT; the app pushes "run"
 //! requests down that socket and the extension streams back progress and the result.
 
-use crate::compat::ClientVersion;
+use crate::compat::{ClientVersion, Ide};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,7 +17,10 @@ use tungstenite::{Message, WebSocket};
 
 pub const PORT: u16 = 47821; // must match PORT in chrome-extension/background.js
 pub const IDE_CLIENT_HEADER: &str = "x-aspm-client";
-pub const IDE_CLIENT_VALUE: &str = "webstorm";
+/// OpenIDEA closes the socket on a frame above 1 MiB, so longer messages reach it in parts.
+const PART_BYTES: usize = 512 << 10;
+/// OpenIDEA also closes it once 8 MiB wait for the plugin.
+const MAX_OPENIDEA_MESSAGE: usize = 6 << 20;
 const PING_INTERVAL: Duration = Duration::from_secs(20); // keeps the extension's service worker awake
 
 pub enum BridgeEvent {
@@ -44,6 +46,7 @@ struct Client {
 struct Peer {
     id: u64,
     outbox: Sender<String>,
+    ide: Ide,
     version: ClientVersion, // plugin version from the x-aspm-client(-public)-version headers
 }
 
@@ -111,6 +114,11 @@ impl Bridge {
         clients.iter().find(|c| c.id == client_id).is_some_and(|c| c.outbox.send(msg.to_string()).is_ok())
     }
 
+    /// The IDE a connected plugin runs in.
+    pub fn peer_ide(&self, peer_id: u64) -> Ide {
+        self.peers.lock().unwrap().iter().find(|p| p.id == peer_id).map(|p| p.ide).unwrap_or_default()
+    }
+
     /// The version a connected IDE plugin reported (None: too old to report one).
     pub fn peer_version(&self, peer_id: u64) -> ClientVersion {
         self.peers.lock().unwrap().iter().find(|p| p.id == peer_id).map(|p| p.version.clone()).unwrap_or_default()
@@ -141,18 +149,17 @@ impl Bridge {
 
         // Browsers always send Origin and web pages can't fake it, nor set custom WS headers.
         // Accept Chrome extensions (Origin: chrome-extension://...) or local IDE plugins (no Origin + X-ASPM-Client).
-        let is_peer = Arc::new(AtomicBool::new(false));
-        let is_peer_cb = is_peer.clone();
+        let peer_ide = Arc::new(Mutex::new(None));
+        let peer_ide_cb = peer_ide.clone();
         let peer_version = Arc::new(Mutex::new(ClientVersion::default()));
         let peer_version_cb = peer_version.clone();
         let check_origin = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            let ide = req.headers().get(IDE_CLIENT_HEADER).and_then(|v| v.to_str().ok()).and_then(Ide::from_header);
             let origin = req.headers().get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
             if origin.starts_with("chrome-extension://") {
                 Ok(resp)
-            } else if origin.is_empty()
-                && req.headers().get(IDE_CLIENT_HEADER).and_then(|v| v.to_str().ok()) == Some(IDE_CLIENT_VALUE)
-            {
-                is_peer_cb.store(true, Ordering::Relaxed);
+            } else if origin.is_empty() && ide.is_some() {
+                *peer_ide_cb.lock().unwrap() = ide;
                 let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
                 *peer_version_cb.lock().unwrap() = ClientVersion::new(
                     header(crate::compat::CLIENT_VERSION_HEADER),
@@ -170,9 +177,10 @@ impl Bridge {
             return;
         }
 
-        if is_peer.load(Ordering::Relaxed) {
+        let ide = *peer_ide.lock().unwrap();
+        if let Some(ide) = ide {
             let version = std::mem::take(&mut *peer_version.lock().unwrap());
-            self.serve_peer(&mut ws, id, version, &events, &*wake);
+            self.serve_peer(&mut ws, id, ide, version, &events, &*wake);
             return;
         }
 
@@ -196,8 +204,12 @@ impl Bridge {
     }
 
     pub fn send_to_peer(&self, peer_id: u64, msg: &Value) {
-        let text = msg.to_string();
+        let mut text = msg.to_string();
         if let Some(peer) = self.peers.lock().unwrap().iter().find(|p| p.id == peer_id) {
+            if peer.ide == Ide::OpenIdea && text.len() > MAX_OPENIDEA_MESSAGE {
+                let error = "The answer is too large for OpenIDEA. Do this in the ASPM window instead.";
+                text = json!({"type": "cmd_result", "reqId": msg["reqId"], "ok": false, "error": error}).to_string();
+            }
             let _ = peer.outbox.send(text);
         }
     }
@@ -217,12 +229,13 @@ impl Bridge {
         &self,
         ws: &mut WebSocket<TcpStream>,
         peer_id: u64,
+        ide: Ide,
         version: ClientVersion,
         events: &Sender<BridgeEvent>,
         wake: &(dyn Fn() + Send + Sync),
     ) {
         let (outbox, inbox) = mpsc::channel();
-        self.peers.lock().unwrap().push(Peer { id: peer_id, outbox, version });
+        self.peers.lock().unwrap().push(Peer { id: peer_id, outbox, ide, version });
         let _ = events.send(BridgeEvent::PeerConnected(peer_id));
         wake();
 
@@ -230,9 +243,10 @@ impl Bridge {
         loop {
             let mut busy = false;
             match ws.read() {
-                Ok(Message::Text(text)) => {
+                // OpenIDEA plugins can only send binary frames
+                Ok(frame @ (Message::Text(_) | Message::Binary(_))) => {
                     busy = true;
-                    if let Ok(msg) = serde_json::from_str::<Value>(text.as_str()) {
+                    if let Ok(msg) = serde_json::from_slice::<Value>(&frame.into_data()) {
                         if msg["cmd"].as_str() == Some("ping") {
                             self.send_to_peer(peer_id, &json!({"type": "pong"}));
                         } else {
@@ -253,12 +267,14 @@ impl Bridge {
             }
             for text in outgoing {
                 busy = true;
-                match ws.send(Message::text(text)) {
-                    Ok(()) => {}
-                    Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(_) => {
-                        self.peers.lock().unwrap().retain(|p| p.id != peer_id);
-                        return;
+                for frame in peer_frames(ide, text) {
+                    match ws.send(frame) {
+                        Ok(()) => {}
+                        Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(_) => {
+                            self.peers.lock().unwrap().retain(|p| p.id != peer_id);
+                            return;
+                        }
                     }
                 }
             }
@@ -389,6 +405,17 @@ fn is_websocket_upgrade(head: &str) -> bool {
     })
 }
 
+/// One text frame, or for a long message to OpenIDEA several binary ones: a byte 1 (more follows)
+/// or 0 (last part), then a slice of the JSON's bytes. JSON never starts with either byte.
+fn peer_frames(ide: Ide, text: String) -> Vec<Message> {
+    if ide != Ide::OpenIdea || text.len() <= PART_BYTES {
+        return vec![Message::text(text)];
+    }
+    let count = text.len().div_ceil(PART_BYTES);
+    let parts = text.as_bytes().chunks(PART_BYTES).enumerate();
+    parts.map(|(i, part)| Message::binary([&[u8::from(i + 1 < count)], part].concat())).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,7 +518,7 @@ mod tests {
 
         // IDE peer: connects with X-ASPM-Client header, emits PeerConnected & PeerCommand, receives send_to_peer
         let mut req = format!("ws://127.0.0.1:{port}").into_client_request().unwrap();
-        req.headers_mut().insert(IDE_CLIENT_HEADER, IDE_CLIENT_VALUE.parse().unwrap());
+        req.headers_mut().insert(IDE_CLIENT_HEADER, "webstorm".parse().unwrap());
         req.headers_mut().insert(crate::compat::CLIENT_VERSION_HEADER, "1.8.0".parse().unwrap());
         req.headers_mut().insert(crate::compat::CLIENT_PUBLIC_VERSION_HEADER, "1.4.0".parse().unwrap());
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -525,6 +552,51 @@ mod tests {
             }
         };
         assert_eq!(reply, json!({"type": "state", "ok": true}));
+    }
+
+    #[test]
+    fn openidea_sends_binary_and_gets_long_messages_in_parts() {
+        let port = 47897;
+        let (tx, rx) = mpsc::channel();
+        let bridge = Bridge::start(port, tx, || {}).unwrap();
+        let connect = |ide: &str| {
+            let mut req = format!("ws://127.0.0.1:{port}").into_client_request().unwrap();
+            req.headers_mut().insert(IDE_CLIENT_HEADER, ide.parse().unwrap());
+            req.headers_mut().insert(crate::compat::CLIENT_VERSION_HEADER, "0.2.0".parse().unwrap());
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tungstenite::client(req, stream).map(|(ws, _)| ws).map_err(|e| e.to_string())
+        };
+        assert!(connect("other").is_err());
+        let mut peer = connect("openidea").unwrap();
+        let wait = Duration::from_secs(5);
+        let Ok(BridgeEvent::PeerConnected(id)) = rx.recv_timeout(wait) else { panic!("not connected") };
+        assert_eq!(bridge.peer_ide(id), Ide::OpenIdea);
+
+        peer.send(Message::binary(json!({"cmd": "push", "path": "D:\\日本"}).to_string().into_bytes())).unwrap();
+        let Ok(BridgeEvent::PeerCommand { msg, .. }) = rx.recv_timeout(wait) else { panic!("no command") };
+        assert_eq!(msg, json!({"cmd": "push", "path": "D:\\日本"}));
+
+        // Three bytes per character, so parts end inside one
+        let long = json!({"type": "diff", "reqId": "1", "text": "日".repeat(500_000)});
+        bridge.send_to_peer(id, &long);
+        let (mut got, mut parts) = (Vec::new(), 0);
+        loop {
+            let frame = peer.read().unwrap().into_data();
+            assert!(frame.len() <= 1 << 20);
+            got.extend_from_slice(&frame[1..]);
+            parts += 1;
+            if frame[0] == 0 {
+                break;
+            }
+            assert_eq!(frame[0], 1);
+        }
+        assert_eq!(parts, 3);
+        assert_eq!(serde_json::from_slice::<Value>(&got).unwrap(), long);
+
+        bridge.send_to_peer(id, &json!({"type": "diff", "reqId": "2", "text": "x".repeat(MAX_OPENIDEA_MESSAGE)}));
+        let refused: Value = serde_json::from_str(peer.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!((&refused["reqId"], &refused["ok"]), (&json!("2"), &json!(false)));
     }
 
     /// Manual: keeps a server on the real port so a real Chrome can connect.

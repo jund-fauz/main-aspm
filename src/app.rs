@@ -1185,7 +1185,7 @@ impl AspmApp {
         self.broadcast_state();
     }
 
-    // ---- IDE plugin RPC (WebStorm thin client) --------------------------------------------------
+    // ---- IDE plugin RPC (WebStorm and OpenIDEA thin clients) --------------------------------------------------
 
     fn send_peer(&self, peer_id: u64, msg: &Value) {
         if let Some(bridge) = &self.bridge {
@@ -1212,6 +1212,7 @@ impl AspmApp {
             "features": compat::APP_FEATURES,
             "minPluginVersion": compat::MIN_PLUGIN_VERSION,
             "minPluginPublicVersion": compat::MIN_PLUGIN_PUBLIC_VERSION,
+            "minOpenideaPluginVersion": compat::MIN_OPENIDEA_PLUGIN_VERSION,
         })
     }
 
@@ -1244,10 +1245,12 @@ impl AspmApp {
 
     fn on_peer_connected(&mut self, peer_id: u64) {
         let version = self.bridge.as_ref().map(|b| b.peer_version(peer_id)).unwrap_or_default();
-        if let Some(warning) = compat::plugin_warning(&version) {
+        let ide = self.bridge.as_ref().map(|b| b.peer_ide(peer_id)).unwrap_or_default();
+        if let Some(warning) = compat::plugin_warning(ide, &version) {
             // Plugins too old to read minPluginVersion still show "notice" as a balloon
             self.send_peer(peer_id, &json!({"type": "notice", "title": "Update the ASPM plugin", "body": warning}));
-            self.warn_version_once(format!("plugin:{}", version.build.unwrap_or_default()), "Update the WebStorm Plugin", warning);
+            let key = format!("plugin:{}:{}", ide.name(), version.build.unwrap_or_default());
+            self.warn_version_once(key, &format!("Update the {} Plugin", ide.name()), warning);
         }
         self.send_peer(peer_id, &self.state_payload());
         let tail = log_tail(&self.log, 65_536);

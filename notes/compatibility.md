@@ -53,6 +53,11 @@ Yang dilihat user:
 Versi tanpa angka (klien lama yang tidak mengirim versi) dihitung **lebih tua** dari minimum.
 Klien seperti itu kemungkinan besar berasal dari store, jadi pesannya menyebut minimum publik.
 
+**Plugin OpenIDEA** (mulai app 2.13.0, plugin 0.2.0) memakai handshake yang sama dengan
+`X-ASPM-Client: openidea`, tapi minimumnya `MIN_OPENIDEA_PLUGIN_VERSION` / `minOpenideaPluginVersion`.
+Ia mengirim frame binary, dan pesan panjang ke arahnya dipecah: lihat [0007](decisions/0007-klien-openidea.md).
+Syarat app-nya ada di `src/compat.rs` plugin itu (`MIN_APP`).
+
 ## Checklist saat menambah fitur yang melibatkan lebih dari satu sisi
 
 1. **App menambah perintah/pesan baru untuk plugin** (mis. `diff`):
@@ -105,4 +110,5 @@ di semua minimum menunjuk ke sana.
 | Handshake versi (peringatan update) | 2.8.0 | 1.8.0 | 1.4.0 |
 | Versi publik di handshake (`*PublicVersion`) | 2.10.0 | 1.10.0 | 1.5.0 |
 | Merge tool 3 panel, Abort Merge, Use Local / Use Google (`merge_tool`) | 2.9.0 | 1.9.0 | – |
+| Klien OpenIDEA (`openidea`) | 2.13.0 | OpenIDEA 0.2.0 | – |
 | Banner konflik di atas file (Resolve / Use Local / Use Google / Abort), hanya plugin | 2.9.0 (`merge_tool`) | 1.11.0 | – |

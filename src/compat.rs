@@ -1,4 +1,4 @@
-//! Version handshake between the app, the WebStorm plugin and the ASPM Bridge Chrome extension.
+//! Version handshake between the app, the WebStorm and OpenIDEA plugins and the ASPM Bridge Chrome extension.
 //!
 //! The three ship separately, so any of them can be older than the others. Each side says which
 //! version it is when it connects, and each warns when the other side (or itself) must be updated
@@ -26,6 +26,7 @@ pub const APP_FEATURES: &[&str] = &[
     "stop",        // 2.4.0
     "claspignore", // 2.1.0
     "compat",      // 2.8.0: this handshake
+    "openidea",    // 2.13.0: the "openidea" client, its binary frames, long messages in parts
     "merge_tool",  // 2.9.0: diff payload "merge" (3 sides per conflict), abort_merge, use_local, use_remote
 ];
 
@@ -36,6 +37,34 @@ pub const MIN_PLUGIN_VERSION: &str = "1.9.0";
 /// The first JetBrains Marketplace release that contains `MIN_PLUGIN_VERSION` (named in warnings
 /// to Marketplace users). None until such a release is planned.
 pub const MIN_PLUGIN_PUBLIC_VERSION: Option<&str> = Some("1.6.0");
+
+/// Oldest OpenIDEA plugin that works with this app. It has its own version line and no store.
+pub const MIN_OPENIDEA_PLUGIN_VERSION: &str = "0.2.0";
+
+/// The IDE a plugin runs in, from its `x-aspm-client` header.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Ide {
+    #[default]
+    WebStorm,
+    OpenIdea,
+}
+
+impl Ide {
+    pub fn from_header(value: &str) -> Option<Self> {
+        match value {
+            "webstorm" => Some(Self::WebStorm),
+            "openidea" => Some(Self::OpenIdea),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::WebStorm => "WebStorm",
+            Self::OpenIdea => "OpenIDEA",
+        }
+    }
+}
 
 /// Oldest Chrome extension that understands every message this app sends (run, refresh, stop).
 pub const MIN_EXTENSION_VERSION: &str = "1.2.0";
@@ -112,7 +141,16 @@ pub fn is_older(version: Option<&str>, min: &str) -> bool {
 }
 
 /// The update warning for a connected plugin, if it is too old.
-pub fn plugin_warning(version: &ClientVersion) -> Option<String> {
+pub fn plugin_warning(ide: Ide, version: &ClientVersion) -> Option<String> {
+    if ide == Ide::OpenIdea {
+        return version.is_older(MIN_OPENIDEA_PLUGIN_VERSION).then(|| {
+            let (have, min) = version.describe(MIN_OPENIDEA_PLUGIN_VERSION, None, "an older version");
+            format!(
+                "The ASPM OpenIDEA plugin ({have}) is older than this app needs ({min}). \
+                 Install a newer build of it in OpenIDEA (Settings > Plugins)."
+            )
+        });
+    }
     version.is_older(MIN_PLUGIN_VERSION).then(|| {
         let (have, min) = version.describe(MIN_PLUGIN_VERSION, MIN_PLUGIN_PUBLIC_VERSION, "an older version");
         format!(
@@ -161,6 +199,18 @@ mod tests {
         assert!(extension_warning(&v(Some("1.3.0"), None)).is_none());
         assert!(extension_warning(&v(Some("1.1.3"), None)).is_some());
         assert!(!is_older(Some(APP_VERSION), "2.9.0"), "merge_tool needs app 2.9.0");
+    }
+
+    #[test]
+    fn openidea_has_its_own_minimum() {
+        assert!(super::plugin_warning(Ide::OpenIdea, &v(Some(MIN_OPENIDEA_PLUGIN_VERSION), None)).is_none());
+        let old = super::plugin_warning(Ide::OpenIdea, &v(Some("0.1.0"), None)).unwrap();
+        assert!(old.contains("OpenIDEA plugin (v0.1.0)") && !old.contains("WebStorm"), "{old}");
+        assert_eq!(Ide::from_header("vscode"), None);
+    }
+
+    fn plugin_warning(version: &ClientVersion) -> Option<String> {
+        super::plugin_warning(Ide::WebStorm, version)
     }
 
     #[test]

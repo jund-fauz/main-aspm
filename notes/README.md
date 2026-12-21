@@ -26,6 +26,7 @@ untuk semua repo di `internal-tools/notes/gotchas.md`.
 | [0004](decisions/0004-run-lewat-server-ditunda.md) | Run function lewat server (`scripts.run`) ditunda | Ditunda |
 | [0005](decisions/0005-stack-dan-letak-server.md) | Stack server: TypeScript + Hono di Cloudflare Workers; repo ikut seamlink | Diterima, belum dikerjakan |
 | [0006](decisions/0006-monorepo-aspm.md) | Menyatukan repo ASPM menjadi satu monorepo seperti seamlink | Diterima, belum dijalankan |
+| [0007](decisions/0007-klien-openidea.md) | Plugin OpenIDEA sebagai klien tersendiri | Diterima, dikerjakan di 2.13.0 |
 
 ## Rancangan (briefs)
 
