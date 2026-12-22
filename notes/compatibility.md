@@ -90,11 +90,24 @@ rilis berikutnya, lalu periksa pasangan publik di semua minimum (langkah 5 di at
 | Sisi | Publik | Private | Catatan |
 |---|---|---|---|
 | App (Microsoft Store) | 2.3.0 | 2.3.0 | Sebelum ada pemisahan versi |
-| App (Microsoft Store) | 2.4.0 | 2.6.0 (`cf6f5b7`) | Di-submit 2026-12-20, menunggu sertifikasi. Tanpa Pull/Diff/Merge dan tanpa handshake |
+| App (Microsoft Store) | 2.4.0 | 2.6.0 (`cf6f5b7`) | **Sudah tayang** (dicek 2026-12-22). Tanpa Pull/Diff/Merge dan tanpa handshake |
 | Plugin (JetBrains Marketplace) | 1.4.0 | 1.4.0 | Sebelum ada pemisahan versi |
-| Plugin (JetBrains Marketplace) | 1.5.0 | 1.6.0 (`fb7f239`) | Di-upload 2026-12-20, menunggu review. Tanpa Diff dan tanpa handshake |
+| Plugin (JetBrains Marketplace) | 1.5.0 | 1.6.0 (`fb7f239`) | **Sudah tayang** (dicek 2026-12-22). Tanpa Diff dan tanpa handshake |
 | Ekstensi (Chrome Web Store) | 1.1.3 | 1.1.3 | Sebelum ada pemisahan versi |
-| Ekstensi (Chrome Web Store) | 1.2.0 | 1.3.0 (`9c4d15d`) | Di-submit 2026-12-20, menunggu review. Punya Stop; mengirim 1.2.0 sebagai versi private |
+| Ekstensi (Chrome Web Store) | 1.2.0 | 1.3.0 (`9c4d15d`) | **Sudah tayang** (dicek 2026-12-22). Punya Stop; mengirim 1.2.0 sebagai versi private |
+
+**Versi di tabel ini sudah rilis: jangan pernah di-build ulang atau ditimpa.** Sebelum build store,
+pastikan `PUBLIC_VERSION` lebih tinggi dari versi yang tayang. Kalau masih sama, naikkan dulu.
+
+File lokal `dist/ASPM_2.4.0.0_x64.msix` (19 Des, ukurannya beda dari paket di Store) dan
+`aspm-webstorm-plugin-1.5.0-marketplace.zip` (berisi private 1.12.0, padahal yang tayang 1.6.0)
+**bukan** isi yang tayang, karena tertimpa build sesudahnya. Jangan di-upload atau dibagikan.
+
+Cara mengecek versi yang tayang tanpa login:
+- App: `https://displaycatalog.mp.microsoft.com/v7.0/products/9P116KDPH87J?market=US&languages=en-US&fieldsTemplate=Details`
+  (cari `PackageFullName`).
+- Plugin: `https://plugins.jetbrains.com/api/plugins/36612/updates` (`approve` dan `listed` harus `true`).
+- Ekstensi: `https://chromewebstore.google.com/detail/dhpaikjlkekfoihfknfommfkcgeoajlp` (kolom Version).
 
 Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.5.0, plugin 1.6.0, ekstensi 1.3.0.
 Rilis app 2.5.0 dan plugin 1.6.0 wajib membawa Diff, merge tool dan handshake, karena pasangan publik
