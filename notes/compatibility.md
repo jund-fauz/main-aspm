@@ -91,8 +91,10 @@ rilis berikutnya, lalu periksa pasangan publik di semua minimum (langkah 5 di at
 |---|---|---|---|
 | App (Microsoft Store) | 2.3.0 | 2.3.0 | Sebelum ada pemisahan versi |
 | App (Microsoft Store) | 2.4.0 | 2.6.0 (`cf6f5b7`) | **Sudah tayang** (dicek 2026-12-22). Tanpa Pull/Diff/Merge dan tanpa handshake |
+| App (Microsoft Store) | 2.5.0 | 2.13.0 (`af1d9d1`) | Di-submit 2026-12-22, menunggu sertifikasi. Diff, Merge, Stash, handshake |
 | Plugin (JetBrains Marketplace) | 1.4.0 | 1.4.0 | Sebelum ada pemisahan versi |
 | Plugin (JetBrains Marketplace) | 1.5.0 | 1.6.0 (`fb7f239`) | **Sudah tayang** (dicek 2026-12-22). Tanpa Diff dan tanpa handshake |
+| Plugin (JetBrains Marketplace) | 1.6.0 | 1.12.2 (`0f118b2`) | Di-upload 2026-12-22, menunggu review. Diff, merge tool, handshake |
 | Ekstensi (Chrome Web Store) | 1.1.3 | 1.1.3 | Sebelum ada pemisahan versi |
 | Ekstensi (Chrome Web Store) | 1.2.0 | 1.3.0 (`9c4d15d`) | **Sudah tayang** (dicek 2026-12-22). Punya Stop; mengirim 1.2.0 sebagai versi private |
 
@@ -109,9 +111,8 @@ Cara mengecek versi yang tayang tanpa login:
 - Plugin: `https://plugins.jetbrains.com/api/plugins/36612/updates` (`approve` dan `listed` harus `true`).
 - Ekstensi: `https://chromewebstore.google.com/detail/dhpaikjlkekfoihfknfommfkcgeoajlp` (kolom Version).
 
-Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.5.0, plugin 1.6.0, ekstensi 1.3.0.
-Rilis app 2.5.0 dan plugin 1.6.0 wajib membawa Diff, merge tool dan handshake, karena pasangan publik
-di semua minimum menunjuk ke sana.
+Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.5.1, plugin 1.6.1, ekstensi 1.3.0.
+Kalau rilis berikutnya memuat fitur baru, naikkan MINOR (app 2.6.0, plugin 1.7.0) sebelum build store.
 
 ## Riwayat fitur lintas sisi
 
