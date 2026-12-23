@@ -30,7 +30,7 @@ Fitur utama per project:
   *Skip Push*.
 - **Add Project** — by script ID, editor URL, atau judul (pencarian judul hanya
   untuk standalone scripts).
-- Per project: **Pull**, **Diff**, **Del**, **Edit**, **Push** (`clasp push`), **Run**, **Stop**, **WebStorm**.
+- Per project: **Pull**, **Diff**, **Del**, **Edit**, **Push** (`clasp push`), **Run**, **Stop**, **Open on IDE** (menu OpenIDEA / WebStorm yang ter-install).
 
 ## Struktur Source
 

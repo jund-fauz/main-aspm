@@ -1,9 +1,13 @@
 //! Small helpers shared by the UI and the background jobs.
 
+use crate::compat::Ide;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
 
 /// Default folder for new projects: `D:\PROGRAM\@App-Script`, or `Documents\Apps Script`
 /// in the user's profile when there is no drive D:.
@@ -143,8 +147,65 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The IDEs with an ASPM plugin, in menu order.
+pub const IDES: [Ide; 2] = [Ide::OpenIdea, Ide::WebStorm];
+
+pub fn installed_ides() -> Vec<Ide> {
+    IDES.into_iter().filter(|ide| find_ide(*ide).is_some()).collect()
+}
+
+pub fn find_ide(ide: Ide) -> Option<PathBuf> {
+    match ide {
+        Ide::OpenIdea => find_openidea(),
+        Ide::WebStorm => find_webstorm(),
+    }
+}
+
+/// The folder its installer recorded (per user, then all users), the default folders, then PATH.
+fn find_openidea() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(|root| {
+            registry_string(root, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenIDEA", "InstallLocation")
+        })
+        .map(|dir| PathBuf::from(dir.trim_matches('"')))
+        .collect();
+    for var in ["LOCALAPPDATA", "ProgramFiles"] {
+        dirs.extend(std::env::var_os(var).map(|dir| PathBuf::from(dir).join("OpenIDEA")));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    exe_in(dirs, "openidea.exe")
+}
+
+fn exe_in(dirs: Vec<PathBuf>, name: &str) -> Option<PathBuf> {
+    dirs.into_iter().map(|dir| dir.join(name)).find(|exe| exe.is_absolute() && exe.is_file())
+}
+
+fn registry_string(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(key), wide(name));
+    let mut buffer = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    // SAFETY: the strings are NUL-terminated, and `bytes` is the size of `buffer`.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    let text = buffer.split(|c| *c == 0).next()?;
+    (status == 0 && !text.is_empty()).then(|| String::from_utf16_lossy(text))
+}
+
 /// Standard installs first (newest binary wins), then PATH, then the Toolbox script.
-pub fn find_webstorm() -> Option<PathBuf> {
+fn find_webstorm() -> Option<PathBuf> {
     let mut roots = Vec::new();
     roots.push(PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join("JetBrains"));
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -287,6 +348,27 @@ pub fn format_inactive_age(last_touched: Option<i64>, now: i64) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exe_is_taken_from_the_first_folder_that_has_it() {
+        let root = std::env::temp_dir().join(format!("aspm-ide-{}", std::process::id()));
+        let (empty, installed) = (root.join("empty"), root.join("installed"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("ide.exe"), "").unwrap();
+        let found = exe_in(vec![PathBuf::new(), empty.clone(), installed.clone()], "ide.exe");
+        let missing = exe_in(vec![empty], "ide.exe");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some(installed.join("ide.exe")));
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn registry_strings() {
+        let key = r"Software\Microsoft\Windows NT\CurrentVersion";
+        assert!(registry_string(HKEY_LOCAL_MACHINE, key, "ProductName").is_some_and(|s| s.starts_with("Windows")));
+        assert_eq!(registry_string(HKEY_LOCAL_MACHINE, key, "aspm-no-such-value"), None);
+    }
 
     #[test]
     fn default_dir_prefers_drive_d() {

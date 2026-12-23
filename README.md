@@ -16,7 +16,7 @@ Windows app to clone, push and run Google Apps Script projects with
   when Google has changes made since your last Pull/Push.
 - **Add Project**: by script ID, editor URL, or title (title search covers standalone scripts only).
 - Per project: **Pull**, **Diff**, **Del**, **Edit**, **Push** (`clasp push`), **Run** (runs a function in Chrome
-  through the [ASPM Bridge extension](chrome-extension/README.md)), **WebStorm**.
+  through the [ASPM Bridge extension](chrome-extension/README.md)), **Open on IDE** (OpenIDEA or WebStorm, whichever is installed).
 
 Projects and settings live in `%USERPROFILE%\.clasp_automator_config.json` and
 `%USERPROFILE%\.clasp_automator_settings.json`. The sync base (the files as of the last

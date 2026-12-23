@@ -114,7 +114,7 @@ Cara mengecek versi yang tayang tanpa login:
 - Plugin: `https://plugins.jetbrains.com/api/plugins/36612/updates` (`approve` dan `listed` harus `true`).
 - Ekstensi: `https://chromewebstore.google.com/detail/dhpaikjlkekfoihfknfommfkcgeoajlp` (kolom Version).
 
-Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.6.1, plugin 1.7.1, ekstensi 1.3.1. Kalau rilis berikutnya memuat fitur baru, naikkan MINOR sebelum build store.
+Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.7.0, plugin 1.7.1, ekstensi 1.3.1. Kalau rilis berikutnya memuat fitur baru, naikkan MINOR sebelum build store.
 
 ## Riwayat fitur lintas sisi
 

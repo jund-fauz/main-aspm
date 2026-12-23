@@ -18,6 +18,8 @@ use windows_reactor::*;
 
 const ARCHIVE_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 const BG_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+/// How often the pump looks for newly installed or removed IDEs.
+const IDE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 const BLUE: Color = Color::rgb(0x29, 0x80, 0xb9);
 const BLUE_HOVER: Color = Color::rgb(0x34, 0x98, 0xdb);
@@ -39,9 +41,9 @@ const PURPLE: Color = Color::rgb(0x8e, 0x44, 0xad);
 const PURPLE_HOVER: Color = Color::rgb(0x9b, 0x59, 0xb6);
 const PURPLE_PRESS: Color = Color::rgb(0x70, 0x36, 0x88);
 
-const WEBSTORM: Color = Color::rgb(0x08, 0x7c, 0xfa);
-const WEBSTORM_HOVER: Color = Color::rgb(0x2d, 0x92, 0xff);
-const WEBSTORM_PRESS: Color = Color::rgb(0x06, 0x62, 0xc7);
+const IDE_BLUE: Color = Color::rgb(0x08, 0x7c, 0xfa);
+const IDE_BLUE_HOVER: Color = Color::rgb(0x2d, 0x92, 0xff);
+const IDE_BLUE_PRESS: Color = Color::rgb(0x06, 0x62, 0xc7);
 
 const TEAL: Color = Color::rgb(0x16, 0xa0, 0x85);
 const TEAL_HOVER: Color = Color::rgb(0x1a, 0xbc, 0x9c);
@@ -431,7 +433,8 @@ pub(crate) enum Msg {
     PushProject(usize),
     OpenRunProject(usize),
     StopProject(usize),
-    OpenWebStorm(usize),
+    OpenInIde(usize, String),
+    IdesChanged(Vec<compat::Ide>),
     TogglePin(usize),
 
     // Project dialog
@@ -517,6 +520,8 @@ pub(crate) struct AspmApp {
     version_warnings: HashSet<String>,
     messages: VecDeque<(String, String)>,
     onboarding: Option<Onboarding>,
+    /// IDEs found on this computer, offered by "Open on IDE"
+    ides: Vec<compat::Ide>,
 }
 
 /// Absolute path of `aspm.ico` for the window icon: next to the exe (MSIX layout), else the source
@@ -592,6 +597,7 @@ impl Component for AspmApp {
             version_warnings: HashSet::new(),
             messages: VecDeque::new(),
             onboarding: None,
+            ides: util::installed_ides(),
         };
 
         // Local server for the ASPM Bridge Chrome extension
@@ -718,10 +724,15 @@ impl Component for AspmApp {
                     }
                 }
             }
-            Msg::OpenWebStorm(i) => {
-                if i < self.projects.len() {
-                    self.open_in_webstorm(i);
+            Msg::OpenInIde(i, name) => {
+                let ide = util::IDES.into_iter().find(|ide| ide.name() == name);
+                if let Some(ide) = ide.filter(|_| i < self.projects.len()) {
+                    self.open_in_ide(i, ide);
                 }
+            }
+            Msg::IdesChanged(ides) => {
+                self.ides = ides;
+                self.spawn_bg_pump(context);
             }
             Msg::TogglePin(i) => {
                 if i < self.projects.len() {
@@ -1031,8 +1042,10 @@ impl AspmApp {
         let next_archive = self.last_archive_check + ARCHIVE_CHECK_INTERVAL;
         let archive_enabled =
             self.settings.auto_archive_enabled || self.settings.auto_delete_archived_enabled;
+        let ides = self.ides.clone();
         context.spawn_background(move |cancel| {
             let guard = rx.lock().unwrap();
+            let mut ides_checked = Instant::now();
             loop {
                 if cancel.is_cancelled() {
                     return Msg::PumpStopped;
@@ -1051,6 +1064,13 @@ impl AspmApp {
                     Err(RecvTimeoutError::Timeout) => {
                         if archive_enabled && Instant::now() >= next_archive {
                             return Msg::ArchiveCheckTick;
+                        }
+                        if ides_checked.elapsed() >= IDE_CHECK_INTERVAL {
+                            ides_checked = Instant::now();
+                            let now = util::installed_ides();
+                            if now != ides {
+                                return Msg::IdesChanged(now);
+                            }
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => return Msg::PumpStopped,
@@ -2393,15 +2413,7 @@ impl AspmApp {
                 )
                 .content(if stopping { "Stopping..." } else { "Stop" })
                 .tooltip(stop_tip),
-                colored_btn(
-                    WEBSTORM,
-                    WEBSTORM_HOVER,
-                    WEBSTORM_PRESS,
-                    Some(82.0),
-                    true,
-                    on_click(context, move || Msg::OpenWebStorm(i)),
-                )
-                .content("WebStorm"),
+                self.open_on_ide_button(context, i),
             ));
 
         Grid::new()
@@ -2409,6 +2421,25 @@ impl AspmApp {
             .column_spacing(8.0)
             .margin(Thickness::xy(2.0, 2.0))
             .children((pin_btn, info_grid, actions))
+    }
+
+    /// A button with a menu of the installed IDEs; disabled when there is none.
+    fn open_on_ide_button(&self, context: &ViewContext<Self>, i: usize) -> View {
+        const LABEL: &str = "Open on IDE \u{25BE}";
+        if self.ides.is_empty() {
+            return compact_btn(Some(104.0), false, Callback::new(|()| {})).content(LABEL);
+        }
+        let items = self.ides.iter().map(|ide| MenuItem::item(ide.name(), ide.name()));
+        colored_btn(
+            IDE_BLUE,
+            IDE_BLUE_HOVER,
+            IDE_BLUE_PRESS,
+            Some(104.0),
+            true,
+            Callback::new(|()| {}),
+        )
+        .content(LABEL)
+        .menu(Menu::new(items, context.callback(move |name: String| Msg::OpenInIde(i, name))))
     }
 
     fn archived_project_row(&self, context: &ViewContext<Self>, i: usize, now: i64) -> View {
@@ -3596,7 +3627,7 @@ impl AspmApp {
             )
     }
 
-    // ---- clone / push / webstorm --------------------------------------------------------------
+    // ---- clone / push / open on IDE --------------------------------------------------------------
 
     /// Pull (formerly "Clone Ulang") for one project row.
     fn start_pull(&mut self, index: usize, mode: PullMode) {
@@ -3832,7 +3863,7 @@ impl AspmApp {
         spawn_push(self.notifier.clone(), job, false);
     }
 
-    fn open_in_webstorm(&mut self, index: usize) {
+    fn open_in_ide(&mut self, index: usize, ide: compat::Ide) {
         let path = PathBuf::from(&self.projects[index].path);
         if !path.is_dir() {
             self.messages.push_back((
@@ -3844,24 +3875,24 @@ impl AspmApp {
             ));
             return;
         }
-        let Some(webstorm) = util::find_webstorm() else {
+        let Some(exe) = util::find_ide(ide) else {
             self.messages.push_back((
-                "WebStorm Not Found".into(),
-                "Could not find WebStorm on this computer.".into(),
+                format!("{} Not Found", ide.name()),
+                format!("Could not find {} on this computer.", ide.name()),
             ));
             return;
         };
         use std::os::windows::process::CommandExt;
-        match std::process::Command::new(&webstorm)
+        match std::process::Command::new(&exe)
             .arg(&path)
             .creation_flags(0x0800_0000)
             .spawn()
         {
             Ok(_) => {
                 self.touch_project(index);
-                self.notifier.log(format!("Opening in WebStorm: {}", path.display()));
+                self.notifier.log(format!("Opening in {}: {}", ide.name(), path.display()));
             }
-            Err(e) => self.messages.push_back(("WebStorm Error".into(), e.to_string())),
+            Err(e) => self.messages.push_back((format!("{} Error", ide.name()), e.to_string())),
         }
     }
 
