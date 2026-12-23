@@ -99,6 +99,7 @@ rilis berikutnya, lalu periksa pasangan publik di semua minimum (langkah 5 di at
 | Plugin (JetBrains Marketplace) | 1.7.0 | 1.14.0 (`96de7e0`) | Di-upload 2026-12-23, menunggu review. Beda `appsscript.json`, ikon tanpa gradasi |
 | Ekstensi (Chrome Web Store) | 1.1.3 | 1.1.3 | Sebelum ada pemisahan versi |
 | Ekstensi (Chrome Web Store) | 1.2.0 | 1.3.0 (`9c4d15d`) | **Sudah tayang** (dicek 2026-12-22). Punya Stop; mengirim 1.2.0 sebagai versi private |
+| Ekstensi (Chrome Web Store) | 1.3.0 | 1.6.0 (`d0c53ea`) | Di-submit 2026-12-23, menunggu peninjauan. Handshake versi, tautan ke Store, ikon tanpa gradasi |
 
 **Versi di tabel ini sudah rilis: jangan pernah di-build ulang atau ditimpa.** Sebelum build store,
 pastikan `PUBLIC_VERSION` lebih tinggi dari versi yang tayang. Kalau masih sama, naikkan dulu.
@@ -113,8 +114,7 @@ Cara mengecek versi yang tayang tanpa login:
 - Plugin: `https://plugins.jetbrains.com/api/plugins/36612/updates` (`approve` dan `listed` harus `true`).
 - Ekstensi: `https://chromewebstore.google.com/detail/dhpaikjlkekfoihfknfommfkcgeoajlp` (kolom Version).
 
-Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.6.1, plugin 1.7.1, ekstensi 1.3.0
-(zip-nya sudah jadi, belum di-upload). Kalau rilis berikutnya memuat fitur baru, naikkan MINOR sebelum build store.
+Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.6.1, plugin 1.7.1, ekstensi 1.3.1. Kalau rilis berikutnya memuat fitur baru, naikkan MINOR sebelum build store.
 
 ## Riwayat fitur lintas sisi
 
