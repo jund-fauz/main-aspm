@@ -93,7 +93,7 @@ rilis berikutnya, lalu periksa pasangan publik di semua minimum (langkah 5 di at
 | App (Microsoft Store) | 2.4.0 | 2.6.0 (`cf6f5b7`) | **Sudah tayang** (dicek 2026-12-22). Tanpa Pull/Diff/Merge dan tanpa handshake |
 | App (Microsoft Store) | 2.5.0 | 2.13.0 (`af1d9d1`) | **Sudah tayang** (dicek 2026-12-23). Diff, Merge, Stash, handshake |
 | App (Microsoft Store) | 2.6.0 | 2.15.0 (`a67e665`) | **Sudah tayang** (dicek 2026-12-23). Beda `appsscript.json`, ikon tanpa gradasi |
-| App (Microsoft Store) | 2.7.0 | 2.16.0 (`c2d3f95`) | Di-submit 2026-12-23, menunggu sertifikasi. Open on IDE (OpenIDEA atau WebStorm) |
+| App (Microsoft Store) | 2.7.0 | 2.16.0 (`c2d3f95`) | **Sudah tayang** (dicek 2026-12-23). Open on IDE (OpenIDEA atau WebStorm) |
 | Plugin (JetBrains Marketplace) | 1.4.0 | 1.4.0 | Sebelum ada pemisahan versi |
 | Plugin (JetBrains Marketplace) | 1.5.0 | 1.6.0 (`fb7f239`) | **Sudah tayang** (dicek 2026-12-22). Tanpa Diff dan tanpa handshake |
 | Plugin (JetBrains Marketplace) | 1.6.0 | 1.12.2 (`0f118b2`) | **Sudah tayang** (dicek 2026-12-23). Diff, merge tool, handshake |
