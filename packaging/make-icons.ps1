@@ -1,14 +1,13 @@
 # Generates ASPM's icons with System.Drawing: the exe .ico (aspm.ico), the window icon
 # (packaging\icon-256.png) and the MSIX assets (packaging\Assets).
-# Design: rounded square, purple -> blue gradient, white "{ }" with a play triangle inside.
+# Design: rounded square, solid purple, white "{ }" with a play triangle inside.
 param([string]$Out = (Join-Path $PSScriptRoot "Assets"))
 
 Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force $Out | Out-Null
 
-$C1 = [System.Drawing.Color]::FromArgb(255, 0x8E, 0x44, 0xAD)   # purple (Run button)
-$C2 = [System.Drawing.Color]::FromArgb(255, 0x08, 0x7C, 0xFA)   # blue (WebStorm button)
+$Fill = [System.Drawing.Color]::FromArgb(255, 0x6B, 0x4F, 0xD3)
 
 function RoundRect([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
     $p = New-Object System.Drawing.Drawing2D.GraphicsPath
@@ -58,8 +57,7 @@ function NewCanvas([int]$w, [int]$h) {
 }
 
 function FillBg($g, [float]$x, [float]$y, [float]$w, [float]$h, [float]$radius) {
-    $rect = New-Object System.Drawing.RectangleF $x, $y, $w, $h
-    $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush $rect, $C1, $C2, 45.0
+    $brush = New-Object System.Drawing.SolidBrush $Fill
     $g.FillPath($brush, (RoundRect $x $y $w $h $radius))
 }
 
@@ -107,6 +105,10 @@ foreach ($t in 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256) {
 
 # Window icon embedded by src\main.rs
 SquareIcon 256 (Join-Path $PSScriptRoot "icon-256.png") 0.0
+
+# Icons of the Chrome extension, when its repo is next to this one
+$Ext = Join-Path $PSScriptRoot "..\..\chrome-extension-module-aspm\icons"
+if (Test-Path $Ext) { foreach ($s in 16, 48, 128) { SquareIcon $s (Join-Path $Ext "$s.png") 0.0 } }
 
 # Multi-size .ico (PNG-compressed entries) for the exe
 $icoSizes = 16, 20, 24, 32, 40, 48, 64, 256
