@@ -280,6 +280,100 @@ pub fn compare(base: Option<&Tree>, local: &Tree, remote: &Tree) -> Vec<FileDiff
     out
 }
 
+// ---- the manifest (appsscript.json) ----------------------------------------------------------
+
+pub const MANIFEST: &str = "appsscript.json";
+
+/// How the local `appsscript.json` differs from the one on Google, so a push question can show it.
+#[derive(Clone, Debug)]
+pub struct ManifestDiff {
+    pub file: FileDiff,
+    /// One line per setting that differs; empty when only the formatting differs or when either
+    /// side isn't valid JSON (then only the text diff tells)
+    pub changes: Vec<String>,
+    pub valid_json: bool,
+}
+
+/// The manifest's path in a tree: at the root, or in the project's `rootDir`.
+fn manifest_path(tree: &Tree) -> Option<&String> {
+    tree.keys().find(|p| *p == MANIFEST).or_else(|| tree.keys().find(|p| p.ends_with("/appsscript.json")))
+}
+
+/// Local vs Google manifest, None when either side has none. Same texts still give a (formatting
+/// only) diff: clasp also asks when just the line endings differ, which a `Tree` doesn't keep.
+pub fn manifest_diff(base: Option<&Tree>, local: &Tree, remote: &Tree) -> Option<ManifestDiff> {
+    let path = manifest_path(local)?;
+    let ours = &local[path];
+    let theirs = &remote[manifest_path(remote)?];
+    let base_text = base.and_then(|b| manifest_path(b).map(|p| &b[p]));
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).ok();
+    let mut changes = Vec::new();
+    let mut valid_json = false;
+    if let (Some(l), Some(r)) = (parse(ours), parse(theirs)) {
+        valid_json = true;
+        json_changes("", Some(&l), Some(&r), &mut changes);
+    }
+    let side = |text: &String| match base_text {
+        Some(b) if !same_text(path, b, text) => Some(Change::Modified),
+        _ => None,
+    };
+    Some(ManifestDiff {
+        file: FileDiff {
+            path: path.clone(),
+            local: side(ours),
+            remote: side(theirs),
+            local_text: Some(ours.clone()),
+            remote_text: Some(theirs.clone()),
+            base_text: base_text.cloned(),
+        },
+        changes,
+        valid_json,
+    })
+}
+
+fn json_changes(field: &str, local: Option<&serde_json::Value>, remote: Option<&serde_json::Value>, out: &mut Vec<String>) {
+    use serde_json::Value;
+    if local == remote {
+        return;
+    }
+    let join = |key: &str| if field.is_empty() { key.to_string() } else { format!("{field}.{key}") };
+    match (local, remote) {
+        (Some(Value::Object(l)), Some(Value::Object(r))) => {
+            let keys: BTreeSet<&String> = l.keys().chain(r.keys()).collect();
+            for key in keys {
+                json_changes(&join(key), l.get(key), r.get(key), out);
+            }
+        }
+        (Some(Value::Array(l)), Some(Value::Array(r))) => {
+            // Services and libraries are matched by name, so one changed version isn't a new list
+            let name = |v: &Value| v["userSymbol"].as_str().map(String::from);
+            let names = |list: &[Value]| list.iter().map(name).collect::<Option<BTreeSet<String>>>().filter(|s| s.len() == list.len());
+            if let (Some(ln), Some(rn)) = (names(l), names(r)) {
+                let before = out.len();
+                let find = |list: &'_ [Value], n: &str| list.iter().find(|v| v["userSymbol"] == n).cloned();
+                for n in ln.union(&rn) {
+                    json_changes(&format!("{field}[{n}]"), find(l, n).as_ref(), find(r, n).as_ref(), out);
+                }
+                if out.len() > before {
+                    return;
+                }
+            } else {
+                let before = out.len();
+                out.extend(l.iter().filter(|v| !r.contains(v)).map(|v| format!("{field}: {v} is only in local")));
+                out.extend(r.iter().filter(|v| !l.contains(v)).map(|v| format!("{field}: {v} is only on Google")));
+                if out.len() > before {
+                    return;
+                }
+            }
+            out.push(format!("{field}: same entries, different order or count"));
+        }
+        (Some(l), Some(r)) => out.push(format!("{field}: {l} in local, {r} on Google")),
+        (Some(l), None) => out.push(format!("{field}: {l} is only in local")),
+        (None, Some(r)) => out.push(format!("{field}: {r} is only on Google")),
+        (None, None) => {}
+    }
+}
+
 // ---- line diff (Myers) -----------------------------------------------------------------------
 
 /// `a[a_start..a_end]` is replaced by `b[b_start..b_end]`.
@@ -948,6 +1042,41 @@ mod tests {
         assert!(same_text("Code.js", "x\n", "x"));
         assert!(!same_text("Code.js", "x", "y"));
         assert!(!same_text("Code.js", "{\"a\":1}", "{ \"a\": 1 }"));
+    }
+
+    #[test]
+    fn manifest_diff_names_the_settings_that_differ() {
+        let local = tree(&[("src/appsscript.json", r#"{"timeZone":"Asia/Jakarta","oauthScopes":["a","b"],
+            "dependencies":{"libraries":[{"userSymbol":"MASTER","version":"3"}]},"webapp":{"access":"ANYONE"}}"#)]);
+        let remote = tree(&[("appsscript.json", r#"{"timeZone":"America/New_York","oauthScopes":["b","c"],
+            "dependencies":{"libraries":[{"userSymbol":"MASTER","version":"4"}]},"runtimeVersion":"V8"}"#)]);
+        let d = manifest_diff(None, &local, &remote).unwrap();
+        assert_eq!(d.file.path, "src/appsscript.json");
+        assert_eq!(d.changes, [
+            r#"dependencies.libraries[MASTER].version: "3" in local, "4" on Google"#,
+            r#"oauthScopes: "a" is only in local"#,
+            r#"oauthScopes: "c" is only on Google"#,
+            r#"runtimeVersion: "V8" is only on Google"#,
+            r#"timeZone: "Asia/Jakarta" in local, "America/New_York" on Google"#,
+            r#"webapp: {"access":"ANYONE"} is only in local"#,
+        ]);
+    }
+
+    #[test]
+    fn manifest_diff_handles_formatting_order_and_broken_json() {
+        let m = |s: &str| tree(&[("appsscript.json", s)]);
+        let d = manifest_diff(None, &m("{\"a\":1}"), &m("{\n  \"a\": 1\n}")).unwrap();
+        assert!(d.valid_json && d.changes.is_empty());
+        let d = manifest_diff(None, &m("{oops"), &m("{\"a\":1}")).unwrap();
+        assert!(!d.valid_json && d.changes.is_empty());
+        let d = manifest_diff(None, &m(r#"{"s":["a","b"]}"#), &m(r#"{"s":["b","a"]}"#)).unwrap();
+        assert_eq!(d.changes, ["s: same entries, different order or count"]);
+        // CRLF vs LF on disk: equal here, but clasp asks
+        assert!(manifest_diff(None, &m("{}"), &m("{}")).unwrap().changes.is_empty());
+        assert!(manifest_diff(None, &m("{}"), &tree(&[("A.js", "")])).is_none());
+        // With a base, the diff tells which side changed
+        let d = manifest_diff(Some(&m("{}")), &m("{}"), &m("{\"a\":1}")).unwrap();
+        assert_eq!((d.file.local, d.file.remote), (None, Some(Change::Modified)));
     }
 
     #[test]

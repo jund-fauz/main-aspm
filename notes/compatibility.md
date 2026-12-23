@@ -111,8 +111,8 @@ Cara mengecek versi yang tayang tanpa login:
 - Plugin: `https://plugins.jetbrains.com/api/plugins/36612/updates` (`approve` dan `listed` harus `true`).
 - Ekstensi: `https://chromewebstore.google.com/detail/dhpaikjlkekfoihfknfommfkcgeoajlp` (kolom Version).
 
-Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.5.1, plugin 1.6.1, ekstensi 1.3.0.
-Kalau rilis berikutnya memuat fitur baru, naikkan MINOR (app 2.6.0, plugin 1.7.0) sebelum build store.
+Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.6.0, plugin 1.7.0 (keduanya memuat
+`manifest_diff`), ekstensi 1.3.0. Kalau rilis berikutnya memuat fitur baru, naikkan MINOR sebelum build store.
 
 ## Riwayat fitur lintas sisi
 
@@ -125,4 +125,5 @@ Kalau rilis berikutnya memuat fitur baru, naikkan MINOR (app 2.6.0, plugin 1.7.0
 | Versi publik di handshake (`*PublicVersion`) | 2.10.0 | 1.10.0 | 1.5.0 |
 | Merge tool 3 panel, Abort Merge, Use Local / Use Google (`merge_tool`) | 2.9.0 | 1.9.0 | – |
 | Klien OpenIDEA (`openidea`) | 2.13.0 | OpenIDEA 0.2.0 | – |
+| Beda isi `appsscript.json` di prompt Push, jawaban `use_remote` (`manifest_diff`) | 2.14.0 | 1.13.0 | – |
 | Banner konflik di atas file (Resolve / Use Local / Use Google / Abort), hanya plugin | 2.9.0 (`merge_tool`) | 1.11.0 | – |

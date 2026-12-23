@@ -25,7 +25,9 @@ Fitur utama per project:
   merge masih konflik: **Use Local** / **Use Google** per file dan **Abort Merge**; status merge
   disimpan di `merge.json` (lihat `sync::MergeState`), plugin membuka merge tool 3 panel IntelliJ.
 - **Push** — ditolak kalau masih ada marker konflik; kalau remote berubah sejak sync terakhir,
-  tanya *Merge* / *Force Push* / *Cancel*.
+  tanya *Merge* / *Force Push* / *Cancel*. Kalau `appsscript.json` berbeda, prompt-nya menampilkan
+  setelan yang beda + diff-nya (`sync::manifest_diff`): *Push & Overwrite* / *Use Google's & Push* /
+  *Skip Push*.
 - **Add Project** — by script ID, editor URL, atau judul (pencarian judul hanya
   untuk standalone scripts).
 - Per project: **Pull**, **Diff**, **Del**, **Edit**, **Push** (`clasp push`), **Run**, **Stop**, **WebStorm**.

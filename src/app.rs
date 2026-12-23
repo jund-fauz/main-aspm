@@ -61,7 +61,7 @@ pub(crate) enum AppEvent {
     Message(String, String),
     CloneFinished(String), // project path
     Pushed { script_id: String, path: String, then_run: Option<PendingRun> },
-    PushPrompt(PushJob, clasp::PushPrompt),
+    PushPrompt(PushQuestion),
     Setup(clasp::Setup),
     ClaspInstalled(&'static str, bool),
     ClaspLoggedIn(bool),
@@ -150,6 +150,69 @@ pub(crate) enum PullMode {
     Stash,
 }
 
+/// A push that waits for the user's answer to something clasp asked.
+#[derive(Clone)]
+pub(crate) struct PushQuestion {
+    job: PushJob,
+    prompt: clasp::PushPrompt,
+    /// What differs in appsscript.json (ManifestOverwrite only; None when Google couldn't be read)
+    manifest: Option<sync::ManifestDiff>,
+}
+
+impl PushQuestion {
+    fn text(&self) -> String {
+        match (&self.manifest, self.prompt) {
+            (Some(m), clasp::PushPrompt::ManifestOverwrite) => format!(
+                "appsscript.json is different in local and on Google.\n\
+                 Push & Overwrite replaces the one on Google. Use Google's & Push replaces your local one first.\n\n{}",
+                manifest_summary(m)
+            ),
+            (None, clasp::PushPrompt::ManifestOverwrite) => format!(
+                "{}\n\nThe version on Google could not be read, so the differences can't be shown.",
+                self.prompt.question()
+            ),
+            _ => self.prompt.question().to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PushAnswer {
+    Yes,
+    /// Take Google's appsscript.json into the local project, then push
+    UseRemoteManifest,
+    No,
+}
+
+/// The settings that differ, for a question's text (also shown by plugins without a diff view).
+fn manifest_summary(m: &sync::ManifestDiff) -> String {
+    let who = match (m.file.local, m.file.remote) {
+        (Some(_), Some(_)) => " (changed on both sides since the last sync)",
+        (Some(_), None) => " (changed only in local since the last sync)",
+        (None, Some(_)) => " (changed only on Google since the last sync)",
+        (None, None) => "",
+    };
+    if !m.valid_json {
+        format!("appsscript.json differs{who}, but one side is not valid JSON.")
+    } else if m.changes.is_empty() {
+        "Only the formatting of appsscript.json differs; every setting is the same.".into()
+    } else {
+        format!("Differences in appsscript.json{who}:\n{}", list_preview(&m.changes, 12))
+    }
+}
+
+/// The three texts the plugin's diff viewer needs, or null.
+fn manifest_payload(m: Option<&sync::ManifestDiff>) -> Value {
+    m.map_or(Value::Null, |m| {
+        json!({
+            "path": m.file.path,
+            "localText": m.file.local_text,
+            "remoteText": m.file.remote_text,
+            "baseText": m.file.base_text,
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyncPromptKind {
     /// Pull would overwrite local changes
@@ -165,6 +228,8 @@ pub(crate) struct SyncPrompt {
     project: Project,
     job: Option<PushJob>,
     files: Vec<String>,
+    /// What differs in appsscript.json, when it is one of `files` (RemoteChanged only)
+    manifest: Option<sync::ManifestDiff>,
 }
 
 impl SyncPrompt {
@@ -184,7 +249,8 @@ impl SyncPrompt {
             ),
             SyncPromptKind::RemoteChanged => format!(
                 "Someone changed these files on Google since your last Pull/Push:\n{files}\n\n\
-                 Merge brings their changes into your local files first. Force Push overwrites them."
+                 Merge brings their changes into your local files first. Force Push overwrites them.{}",
+                self.manifest.as_ref().map_or(String::new(), |m| format!("\n\n{}", manifest_summary(m)))
             ),
         }
     }
@@ -443,7 +509,7 @@ pub(crate) struct AspmApp {
     run_dialog: Option<RunDialog>,
     delete_confirm: Option<usize>,
     clone_conflicts: VecDeque<CloneConflict>, // clones waiting for an answer about stray files
-    push_prompt: Option<(PushJob, clasp::PushPrompt)>,
+    push_prompt: Option<PushQuestion>,
     sync_prompt: Option<SyncPrompt>,
     diff_dialog: Option<DiffDialog>,
     diff_generation: u64,
@@ -866,7 +932,11 @@ impl Component for AspmApp {
                 }
             }
             Msg::PushPromptClosed(result) => {
-                self.resolve_push_prompt(result == ContentDialogResult::Primary);
+                self.resolve_push_prompt(match result {
+                    ContentDialogResult::Primary => PushAnswer::Yes,
+                    ContentDialogResult::Secondary => PushAnswer::UseRemoteManifest,
+                    _ => PushAnswer::No,
+                });
             }
             Msg::PushPromptOpenUrl => {
                 open_url(clasp::APPS_SCRIPT_SETTINGS_URL);
@@ -1076,8 +1146,8 @@ impl AspmApp {
                     self.load_diff();
                 }
             }
-            AppEvent::PushPrompt(job, prompt) => {
-                self.push_prompt = Some((job, prompt));
+            AppEvent::PushPrompt(question) => {
+                self.push_prompt = Some(question);
                 if let (Some(bridge), Some(payload)) = (&self.bridge, self.push_prompt_payload()) {
                     bridge.broadcast_to_peers(&payload);
                 }
@@ -1223,7 +1293,8 @@ impl AspmApp {
     }
 
     fn push_prompt_payload(&self) -> Option<Value> {
-        let (job, prompt) = self.push_prompt.as_ref()?;
+        let question = self.push_prompt.as_ref()?;
+        let PushQuestion { job, prompt, manifest } = question;
         let kind = match prompt {
             clasp::PushPrompt::ManifestOverwrite => "manifest_overwrite",
             clasp::PushPrompt::Login => "login",
@@ -1232,9 +1303,11 @@ impl AspmApp {
         Some(json!({
             "type": "push_prompt",
             "name": job.name,
+            "projectPath": job.path.to_string_lossy(),
             "kind": kind,
             "title": prompt.title(),
-            "question": prompt.question(),
+            "question": question.text(),
+            "manifest": manifest_payload(manifest.as_ref()),
             "url": if *prompt == clasp::PushPrompt::EnableApi {
                 Some(clasp::APPS_SCRIPT_SETTINGS_URL)
             } else {
@@ -1378,8 +1451,13 @@ impl AspmApp {
                 reply(self, true, None);
             }
             "push_prompt_answer" => {
-                let yes = msg["answer"].as_bool().unwrap_or(false);
-                self.resolve_push_prompt(yes);
+                // "choice" came with 2.14.0; older plugins only send the yes/no "answer"
+                let answer = match (msg["choice"].as_str(), msg["answer"].as_bool()) {
+                    (Some("use_remote"), _) => PushAnswer::UseRemoteManifest,
+                    (_, Some(true)) => PushAnswer::Yes,
+                    _ => PushAnswer::No,
+                };
+                self.resolve_push_prompt(answer);
                 reply(self, true, None);
             }
             "list_functions" => {
@@ -2922,10 +3000,11 @@ impl AspmApp {
     }
 
     fn push_prompt_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
-        let Some((job, prompt)) = &self.push_prompt else {
+        let Some(question) = &self.push_prompt else {
             return ContentDialog::new().is_open(false).into();
         };
-        let prompt = *prompt;
+        let PushQuestion { job, manifest, .. } = question;
+        let prompt = question.prompt;
         let (yes, no) = match prompt {
             clasp::PushPrompt::ManifestOverwrite => ("Push & Overwrite", "Skip Push"),
             clasp::PushPrompt::Login => ("Login", "Cancel"),
@@ -2940,10 +3019,14 @@ impl AspmApp {
             KeyedView::new(
                 "question",
                 TextBlock::new()
-                    .text(prompt.question())
-                    .text_wrapping(TextWrapping::Wrap),
+                    .text(question.text())
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true),
             ),
         ];
+        if let Some(m) = manifest {
+            items.extend(self.manifest_diff_rows(m));
+        }
         if prompt == clasp::PushPrompt::EnableApi {
             items.push(KeyedView::new(
                 "api_link",
@@ -2957,9 +3040,37 @@ impl AspmApp {
             .is_open(open)
             .title(prompt.title())
             .primary_button_text(yes)
+            // An empty text hides the button
+            .secondary_button_text(if manifest.is_some() { "Use Google's & Push" } else { "" })
             .close_button_text(no)
             .on_closed(context.callback(Msg::PushPromptClosed))
             .content(StackPanel::new().spacing(8.0).min_width(400.0).keyed_children(items))
+    }
+
+    /// The legend and text diff of appsscript.json, for the push questions.
+    fn manifest_diff_rows(&self, m: &sync::ManifestDiff) -> Vec<KeyedView> {
+        vec![
+            KeyedView::new(
+                "manifest_legend",
+                TextBlock::new()
+                    .text("appsscript.json:   - Google (remote)    + local")
+                    .font_size(11.5)
+                    .foreground(self.muted_color()),
+            ),
+            KeyedView::new(
+                "manifest_diff",
+                Border::new()
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .content(
+                        ScrollViewer::new()
+                            .height(220.0)
+                            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                            .content(self.diff_text_view(&m.file)),
+                    ),
+            ),
+        ]
     }
 
     fn sync_prompt_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
@@ -2967,6 +3078,24 @@ impl AspmApp {
             return ContentDialog::new().is_open(false).into();
         };
         let (primary, secondary) = prompt.buttons();
+        let mut items: Vec<KeyedView> = vec![
+            KeyedView::new(
+                "name",
+                TextBlock::new()
+                    .text(util::format_name_from_path(&prompt.project.path))
+                    .font_weight(FontWeight::SEMI_BOLD),
+            ),
+            KeyedView::new(
+                "question",
+                TextBlock::new()
+                    .text(prompt.question())
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true),
+            ),
+        ];
+        if let Some(m) = &prompt.manifest {
+            items.extend(self.manifest_diff_rows(m));
+        }
         ContentDialog::new()
             .is_open(open)
             .title(prompt.title())
@@ -2974,15 +3103,7 @@ impl AspmApp {
             .secondary_button_text(secondary)
             .close_button_text("Cancel")
             .on_closed(context.callback(Msg::SyncPromptClosed))
-            .content(StackPanel::new().spacing(8.0).min_width(400.0).children((
-                TextBlock::new()
-                    .text(util::format_name_from_path(&prompt.project.path))
-                    .font_weight(FontWeight::SEMI_BOLD),
-                TextBlock::new()
-                    .text(prompt.question())
-                    .text_wrapping(TextWrapping::Wrap)
-                    .is_text_selection_enabled(true),
-            )))
+            .content(StackPanel::new().spacing(8.0).min_width(400.0).keyed_children(items))
     }
 
     fn diff_colors(&self) -> [(Color, Color); 4] {
@@ -3647,6 +3768,8 @@ impl AspmApp {
             "primary": primary,
             "secondary": secondary,
             "files": prompt.files,
+            "projectPath": prompt.project.path,
+            "manifest": manifest_payload(prompt.manifest.as_ref()),
         }))
     }
 
@@ -4305,14 +4428,37 @@ impl AspmApp {
         }
     }
 
-    fn resolve_push_prompt(&mut self, yes: bool) {
-        let Some((job, prompt)) = self.push_prompt.take() else {
+    fn resolve_push_prompt(&mut self, answer: PushAnswer) {
+        let Some(PushQuestion { job, prompt, manifest }) = self.push_prompt.take() else {
             return;
         };
         if let Some(bridge) = &self.bridge {
             bridge.broadcast_to_peers(&json!({"type": "push_prompt_cleared"}));
         }
         let n = self.notifier.clone();
+        // Without Google's manifest there is nothing to take, so that answer pushes nothing
+        let take_remote = match (answer, manifest) {
+            (PushAnswer::UseRemoteManifest, Some(m)) => Some(m.file),
+            _ => None,
+        };
+        let mut yes = answer == PushAnswer::Yes;
+        if let Some(file) = take_remote {
+            let write = std::collections::BTreeMap::from([(file.path.clone(), file.remote_text)]);
+            match sync::apply_writes(&job.path, &write) {
+                Ok(()) => {
+                    n.log(format!("Took Google's {} into {}.", file.path, job.name));
+                    if let Some(bridge) = &self.bridge {
+                        let path = job.path.to_string_lossy();
+                        bridge.broadcast_to_peers(&json!({"type": "sync_changed", "path": path}));
+                    }
+                    yes = true;
+                }
+                Err(e) => {
+                    n.log(format!("FAILED: could not write {e}"));
+                    self.messages.push_back(("Push".into(), format!("Could not replace appsscript.json:\n{e}")));
+                }
+            }
+        }
         if !yes {
             n.log(format!("Push of {} skipped by user.", job.name));
             if let Some(run) = job.then_run {
@@ -4557,6 +4703,8 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
             None
         }
     };
+    // Kept from the check below, so a question about the manifest needn't fetch it again
+    let mut remote_tree = None;
     if let Some(local) = &local {
         let conflicted = sync::conflicted_files(local);
         if !conflicted.is_empty() {
@@ -4600,14 +4748,21 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
                                 pinned: false,
                                 last_touched: None,
                             };
+                            let manifest = behind
+                                .iter()
+                                .any(|p| p == sync::MANIFEST || p.ends_with("/appsscript.json"))
+                                .then(|| sync::manifest_diff(Some(&base), local, &remote.tree))
+                                .flatten();
                             n.send(AppEvent::SyncPrompt(SyncPrompt {
                                 kind: SyncPromptKind::RemoteChanged,
+                                manifest,
                                 project,
                                 job: Some(job),
                                 files: behind,
                             }));
                             return;
                         }
+                        remote_tree = Some(remote.tree);
                     }
                     Err(e) => n.log(format!("Could not check Google for changes ({e}); pushing anyway.")),
                 }
@@ -4637,8 +4792,30 @@ fn push_blocking(n: &Notifier, job: PushJob, force: bool) {
         .filter(|p| !(force && *p == clasp::PushPrompt::ManifestOverwrite))
     {
         Some(prompt) => {
+            let manifest = match (&local, prompt) {
+                (Some(local), clasp::PushPrompt::ManifestOverwrite) => {
+                    let remote = remote_tree.map_or_else(
+                        || {
+                            n.log("Reading appsscript.json from Google to compare...");
+                            sync::fetch_remote(&job.script_id, "latest").map(|r| r.tree)
+                        },
+                        Ok,
+                    );
+                    match remote {
+                        Ok(remote) => sync::manifest_diff(store.load_base().as_ref(), local, &remote),
+                        Err(e) => {
+                            n.log(format!("Could not read Google's appsscript.json: {e}"));
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(m) = &manifest {
+                n.log(manifest_summary(m));
+            }
             n.log(format!("WAITING: {name} needs your answer ({}).", prompt.title()));
-            n.send(AppEvent::PushPrompt(job, prompt));
+            n.send(AppEvent::PushPrompt(PushQuestion { job, prompt, manifest }));
         }
         None if ok => {
             n.log(format!("SUCCESS: {name} pushed."));
@@ -4743,6 +4920,7 @@ fn pull_project(project: &Project, preserved: &[String], mode: PullMode, n: &Not
                         n.log(format!("WAITING: {name} has local changes; answer in the ASPM window."));
                         n.send(AppEvent::SyncPrompt(SyncPrompt {
                             kind: SyncPromptKind::LocalChanges,
+                            manifest: None,
                             project: project.clone(),
                             job: None,
                             files: changed,
@@ -5015,6 +5193,35 @@ mod tests {
         let none = DiffReport { has_base: true, files: vec![], stash_count: 0, stash_label: None, merge: None };
         assert!(diff_payload("r", &Ok(none))["merge"].is_null());
     }
+
+    #[test]
+    fn push_question_tells_what_differs_in_the_manifest() {
+        let tree = |s: &str| sync::Tree::from([("appsscript.json".to_string(), s.to_string())]);
+        let manifest = sync::manifest_diff(None, &tree(r#"{"timeZone":"A"}"#), &tree(r#"{"timeZone":"B"}"#));
+        let project = Project {
+            id: "S".into(),
+            path: r"C:\x\demo".into(),
+            version: "latest".into(),
+            archived: false,
+            archived_at: None,
+            pinned: false,
+            last_touched: None,
+        };
+        let mut q = PushQuestion {
+            job: PushJob::new(&project, None),
+            prompt: clasp::PushPrompt::ManifestOverwrite,
+            manifest,
+        };
+        assert!(q.text().contains(r#"timeZone: "A" in local, "B" on Google"#), "{}", q.text());
+        // The field names the plugin's DiffFile reads
+        let v = manifest_payload(q.manifest.as_ref());
+        assert_eq!(v, json!({"path": "appsscript.json", "localText": r#"{"timeZone":"A"}"#,
+            "remoteText": r#"{"timeZone":"B"}"#, "baseText": null}));
+        q.manifest = None;
+        assert!(q.text().contains("could not be read"));
+        assert!(manifest_payload(None).is_null());
+    }
+
     #[test]
     fn stray_clasp_files_reports_without_deleting() {
         let root = std::env::temp_dir().join(format!("aspm-stray-{}", std::process::id()));
