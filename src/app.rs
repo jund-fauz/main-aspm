@@ -1387,26 +1387,20 @@ impl AspmApp {
     }
 
     fn find_project_index(&self, id: &str, path: &str) -> Option<usize> {
-        let norm = |p: &str| p.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
-        let target_path = norm(path);
-        if !id.is_empty() && !target_path.is_empty() {
-            if let Some(i) = self
-                .projects
-                .iter()
-                .position(|p| p.id == id && norm(&p.path) == target_path)
-            {
-                return Some(i);
-            }
+        find_project(&self.projects, id, path)
+    }
+
+    /// Warns when the project just saved at `index` shares its folder with other entries: in the
+    /// IDE that sent the command (`peer`), or in a dialog here.
+    fn warn_shared_folder(&mut self, index: usize, peer: Option<u64>) {
+        let Some(body) = shared_folder_warning(&self.projects, index) else {
+            return;
+        };
+        self.notifier.log(format!("WARNING: {}", body.replace('\n', " ")));
+        match peer {
+            Some(id) => self.send_peer(id, &json!({"type": "notice", "title": SHARED_FOLDER_TITLE, "body": body})),
+            None => self.messages.push_back((SHARED_FOLDER_TITLE.into(), body)),
         }
-        if !target_path.is_empty() {
-            if let Some(i) = self.projects.iter().position(|p| norm(&p.path) == target_path) {
-                return Some(i);
-            }
-        }
-        if !id.is_empty() {
-            return self.projects.iter().position(|p| p.id == id);
-        }
-        None
     }
 
     fn on_peer_command(&mut self, peer_id: u64, msg: &Value) {
@@ -1740,6 +1734,7 @@ impl AspmApp {
                     if self.projects[existing_idx].archived {
                         self.restore_project(existing_idx);
                         reply(self, true, None);
+                        self.warn_shared_folder(existing_idx, Some(peer_id));
                     } else {
                         reply(self, false, Some("Project is already in the ASPM list."));
                     }
@@ -1758,6 +1753,7 @@ impl AspmApp {
                 self.save_projects();
                 self.notifier.log(format!("Added project: {name} ({id})"));
                 reply(self, true, None);
+                self.warn_shared_folder(self.projects.len() - 1, Some(peer_id));
             }
             "edit_project" => {
                 let old_id = msg["oldId"].as_str().unwrap_or("");
@@ -1774,6 +1770,7 @@ impl AspmApp {
                     return;
                 }
                 let prev = &self.projects[i];
+                let moved = normalize_path(&prev.path) != normalize_path(&path);
                 self.projects[i] = Project {
                     id,
                     path,
@@ -1785,6 +1782,9 @@ impl AspmApp {
                 };
                 self.save_projects();
                 reply(self, true, None);
+                if moved {
+                    self.warn_shared_folder(i, Some(peer_id));
+                }
             }
             "save_settings" => {
                 let s = &msg["settings"];
@@ -4136,6 +4136,7 @@ impl AspmApp {
             if self.projects[existing_idx].archived {
                 self.restore_project(existing_idx);
                 self.project_dialog = None;
+                self.warn_shared_folder(existing_idx, None);
             } else {
                 self.messages.push_back((
                     "Already Added".into(),
@@ -4161,6 +4162,7 @@ impl AspmApp {
         self.save_projects();
         self.notifier.log(format!("Added project: {} ({})", script.name, script.id));
         self.project_dialog = None;
+        self.warn_shared_folder(self.projects.len() - 1, None);
     }
 
     fn save_project(&mut self) {
@@ -4185,12 +4187,22 @@ impl AspmApp {
             self.messages.push_back(("Error".into(), "All fields are required".into()));
             return;
         }
-        match d.index {
-            Some(i) if i < self.projects.len() => self.projects[i] = project,
-            _ => self.projects.push(project),
-        }
+        let (index, moved) = match d.index {
+            Some(i) if i < self.projects.len() => {
+                let moved = normalize_path(&self.projects[i].path) != normalize_path(&project.path);
+                self.projects[i] = project;
+                (i, moved)
+            }
+            _ => {
+                self.projects.push(project);
+                (self.projects.len() - 1, true)
+            }
+        };
         self.save_projects();
         self.project_dialog = None;
+        if moved {
+            self.warn_shared_folder(index, None);
+        }
     }
 
     // ---- settings -----------------------------------------------------------------------------
@@ -4741,6 +4753,56 @@ fn filtered_run_functions(d: &RunDialog) -> Vec<(String, String)> {
 }
 
 // ---- domain helpers ---------------------------------------------------------------------------
+
+const SHARED_FOLDER_TITLE: &str = "Folder Already in Use";
+
+/// Paths compare without case, separator style or trailing separator.
+fn normalize_path(path: &str) -> String {
+    path.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
+}
+
+/// The entry with this ID and path, else one at this path, else one with this ID. Several entries
+/// may share a folder: active ones go before archived ones.
+fn find_project(projects: &[Project], id: &str, path: &str) -> Option<usize> {
+    let target = normalize_path(path);
+    let find = |matches: &dyn Fn(&Project) -> bool| {
+        let active = projects.iter().position(|p| !p.archived && matches(p));
+        active.or_else(|| projects.iter().position(matches))
+    };
+    let same_id = |p: &Project| p.id == id;
+    let same_path = |p: &Project| normalize_path(&p.path) == target;
+    match (id.is_empty(), target.is_empty()) {
+        (true, true) => None,
+        (false, true) => find(&same_id),
+        (true, false) => find(&same_path),
+        (false, false) => find(&|p| same_id(p) && same_path(p))
+            .or_else(|| find(&same_path))
+            .or_else(|| find(&same_id)),
+    }
+}
+
+/// Names the other entries that use the folder of the project at `index`, if there are any.
+fn shared_folder_warning(projects: &[Project], index: usize) -> Option<String> {
+    let project = projects.get(index)?;
+    let folder = normalize_path(&project.path);
+    let others: Vec<String> = projects
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| *i != index && normalize_path(&p.path) == folder)
+        .map(|(_, p)| {
+            let state = if p.archived { "archived" } else { "active" };
+            format!("- {} ({state}), Script ID {}", util::format_name_from_path(&p.path), p.id)
+        })
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The project was saved, but its folder is also used by:\n{}\n\nFolder: {}\n\nDelete the entry you don't use from the ASPM list (keep the folder on disk).",
+        others.join("\n"),
+        project.path
+    ))
+}
 
 /// Removes archived (non-pinned) projects that have remained in the archive list strictly longer than `max_days`.
 /// Legacy archived projects lacking `archived_at` are seeded with `now` rather than deleted immediately.
@@ -5378,6 +5440,51 @@ mod tests {
         assert!(stray.is_file());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn entry(id: &str, path: &str, archived: bool) -> Project {
+        Project {
+            id: id.into(),
+            path: path.into(),
+            version: "latest".into(),
+            archived,
+            archived_at: None,
+            pinned: false,
+            last_touched: None,
+        }
+    }
+
+    #[test]
+    fn find_project_prefers_the_exact_entry_then_active_ones() {
+        let projects = [
+            entry("OLD", r"D:\x\eceran", true),
+            entry("NEW", r"D:\x\eceran", false),
+            entry("ARCHIVED", r"D:\x\other", true),
+        ];
+        assert_eq!(find_project(&projects, "OLD", r"D:\x\eceran"), Some(0));
+        assert_eq!(find_project(&projects, "NEW", "d:/X/Eceran/"), Some(1));
+        assert_eq!(find_project(&projects, "", r"D:\x\eceran"), Some(1));
+        assert_eq!(find_project(&projects, "GONE", r"D:\x\eceran"), Some(1));
+        assert_eq!(find_project(&projects, "", r"D:\x\other"), Some(2));
+        assert_eq!(find_project(&projects, "OLD", r"D:\x\moved"), Some(0));
+        assert_eq!(find_project(&projects, "OLD", ""), Some(0));
+        assert_eq!(find_project(&projects, "", ""), None);
+        assert_eq!(find_project(&projects, "GONE", r"D:\x\gone"), None);
+    }
+
+    #[test]
+    fn shared_folder_warning_names_the_other_entries() {
+        let projects = [
+            entry("OLD", r"D:\x\eceran", true),
+            entry("NEW", "d:/X/Eceran/", false),
+            entry("ALONE", r"D:\x\eceran-2", false),
+        ];
+        let text = shared_folder_warning(&projects, 1).unwrap();
+        assert!(text.contains("- Eceran (archived), Script ID OLD"), "{text}");
+        assert!(!text.contains("NEW"), "{text}");
+        assert!(shared_folder_warning(&projects, 0).unwrap().contains("(active), Script ID NEW"));
+        assert_eq!(shared_folder_warning(&projects, 2), None);
+        assert_eq!(shared_folder_warning(&projects, 9), None);
     }
 
     #[test]
