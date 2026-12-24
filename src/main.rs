@@ -7,6 +7,7 @@ mod claspignore;
 mod clean;
 mod compat;
 mod config;
+mod recycle;
 mod single_instance;
 mod sync;
 mod util;

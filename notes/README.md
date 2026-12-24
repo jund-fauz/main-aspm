@@ -28,6 +28,7 @@ untuk semua repo di `internal-tools/notes/gotchas.md`.
 | [0006](decisions/0006-monorepo-aspm.md) | Menyatukan repo ASPM menjadi satu monorepo seperti seamlink | Diterima, belum dijalankan |
 | [0007](decisions/0007-klien-openidea.md) | Plugin OpenIDEA sebagai klien tersendiri | Diterima, dikerjakan di 2.13.0 |
 | [0008](decisions/0008-tampilkan-beda-manifest.md) | Prompt Push menampilkan beda `appsscript.json`, bukan hanya timpa atau tidak | Diterima, dikerjakan di 2.14.0 |
+| [0009](decisions/0009-hapus-folder-ke-recycle-bin.md) | Hapus project bisa sekaligus menghapus foldernya, lewat Recycle Bin | Diterima, dikerjakan di 2.17.0 |
 
 ## Rancangan (briefs)
 

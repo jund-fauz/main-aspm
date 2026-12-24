@@ -39,6 +39,7 @@ Fitur utama per project:
 - `src/clasp.rs` — wrapper pemanggilan CLI `clasp`.
 - `src/config.rs` — baca/tulis config & settings.
 - `src/clean.rs` — pembersihan folder saat Pull (mempertahankan file settings).
+- `src/recycle.rs` — opsi *Also delete folder on disk* saat Del: cek pengaman + pindah ke Recycle Bin.
 - `src/sync.rs` — model ala git: base (snapshot remote saat Pull/Push/Merge terakhir, di
   `%USERPROFILE%\.aspm\sync\`), baca file lokal (`clasp status --json`), fetch remote ke folder
   temp (`clasp clone ... -P .`), diff (Myers), merge 3-way, stash/discard, status merge

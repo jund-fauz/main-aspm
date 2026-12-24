@@ -6,7 +6,7 @@ use crate::config::{
     Settings,
 };
 use crate::util::{self, Script};
-use crate::{clasp, claspignore, clean, compat, single_instance, sync};
+use crate::{clasp, claspignore, clean, compat, recycle, single_instance, sync};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -62,6 +62,8 @@ pub(crate) enum AppEvent {
     Log(String),
     Message(String, String),
     CloneFinished(String), // project path
+    /// "Also delete folder on disk" finished; the project leaves the list only if it worked
+    FolderDeleted { project: Project, result: Result<(), String> },
     Pushed { script_id: String, path: String, then_run: Option<PendingRun> },
     PushPrompt(PushQuestion),
     Setup(clasp::Setup),
@@ -317,6 +319,13 @@ struct RunDialog {
     reload: bool,
 }
 
+struct DeleteConfirm {
+    index: usize,
+    delete_folder: bool,
+    /// Why the folder can't be deleted (disables the checkbox)
+    blocked: Option<String>,
+}
+
 /// A run sent to Chrome that hasn't reported its result yet.
 struct ActiveRun {
     label: String,
@@ -474,6 +483,7 @@ pub(crate) enum Msg {
     DiffDialogClosed(ContentDialogResult),
 
     // Small modals
+    DeleteFolderToggled(bool),
     DeleteConfirmClosed(ContentDialogResult),
     CloneConflictClosed(ContentDialogResult),
     PushPromptClosed(ContentDialogResult),
@@ -510,7 +520,7 @@ pub(crate) struct AspmApp {
     project_dialog: Option<ProjectDialog>,
     settings_dialog: Option<SettingsDialog>,
     run_dialog: Option<RunDialog>,
-    delete_confirm: Option<usize>,
+    delete_confirm: Option<DeleteConfirm>,
     clone_conflicts: VecDeque<CloneConflict>, // clones waiting for an answer about stray files
     push_prompt: Option<PushQuestion>,
     sync_prompt: Option<SyncPrompt>,
@@ -699,7 +709,11 @@ impl Component for AspmApp {
             }
             Msg::RequestDeleteProject(i) => {
                 if i < self.projects.len() {
-                    self.delete_confirm = Some(i);
+                    self.delete_confirm = Some(DeleteConfirm {
+                        index: i,
+                        delete_folder: false,
+                        blocked: self.folder_delete_blocked(i),
+                    });
                 }
             }
             Msg::EditProject(i) => {
@@ -927,13 +941,22 @@ impl Component for AspmApp {
             }
 
             // Small modals
+            Msg::DeleteFolderToggled(val) => {
+                if let Some(d) = self.delete_confirm.as_mut() {
+                    d.delete_folder = val;
+                }
+            }
             Msg::DeleteConfirmClosed(result) => {
-                if let Some(index) = self.delete_confirm.take() {
-                    if result == ContentDialogResult::Primary && index < self.projects.len() {
-                        let name = util::format_name_from_path(&self.projects[index].path);
-                        self.projects.remove(index);
-                        self.save_projects();
-                        self.notifier.log(format!("Deleted project: {name}"));
+                if let Some(d) = self.delete_confirm.take() {
+                    if result == ContentDialogResult::Primary && d.index < self.projects.len() {
+                        if d.delete_folder {
+                            self.delete_project_and_folder(d.index);
+                        } else {
+                            let name = util::format_name_from_path(&self.projects[d.index].path);
+                            self.projects.remove(d.index);
+                            self.save_projects();
+                            self.notifier.log(format!("Deleted project: {name}"));
+                        }
                     }
                 }
             }
@@ -1151,6 +1174,13 @@ impl AspmApp {
                 if let Some(bridge) = &self.bridge {
                     bridge.broadcast_to_peers(&json!({"type": "clone_finished", "path": path}));
                 }
+                self.broadcast_state();
+            }
+            AppEvent::FolderDeleted { project, result } => {
+                // Not CloneFinished: that would tell the IDE plugins a pull finished
+                self.cloning.remove(&project.path);
+                self.busy_label.remove(&project.path);
+                self.on_folder_deleted(&project, result);
                 self.broadcast_state();
             }
             AppEvent::Pushed { script_id, path, then_run } => {
@@ -1889,6 +1919,74 @@ impl AspmApp {
         self.save_projects();
         let verb = if pinned { "Pinned" } else { "Unpinned" };
         self.notifier.log(format!("{verb} project: {name}"));
+    }
+
+    /// Why the folder of this project can't be deleted from disk, or `None` when it can.
+    fn folder_delete_blocked(&self, index: usize) -> Option<String> {
+        let project = &self.projects[index];
+        if self.cloning.contains(&project.path) {
+            return Some("The project is busy. Try again when it finishes.".into());
+        }
+        let mut keep: Vec<PathBuf> = self
+            .projects
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, p)| PathBuf::from(&p.path))
+            .collect();
+        keep.push(self.settings.project_dir());
+        recycle::blocked_reason(Path::new(&project.path), &keep)
+    }
+
+    /// Moves the folder to the Recycle Bin in the background; `on_folder_deleted` does the rest.
+    fn delete_project_and_folder(&mut self, index: usize) {
+        let project = self.projects[index].clone();
+        // Checked again: the disk or the list may have changed while the dialog was open
+        if let Some(reason) = self.folder_delete_blocked(index) {
+            self.on_folder_deleted(&project, Err(reason));
+            return;
+        }
+        self.cloning.insert(project.path.clone());
+        self.busy_label.insert(project.path.clone(), "Deleting...");
+        self.broadcast_state();
+        let n = self.notifier.clone();
+        thread::spawn(move || {
+            let result = recycle::move_to_recycle_bin(Path::new(&project.path));
+            n.send(AppEvent::FolderDeleted { project, result });
+        });
+    }
+
+    fn on_folder_deleted(&mut self, project: &Project, result: Result<(), String>) {
+        let name = util::format_name_from_path(&project.path);
+        if let Err(e) = result {
+            self.notifier.log(format!("ERROR: could not delete the folder of {name}: {e}"));
+            self.messages.push_back((
+                "Delete Error".into(),
+                format!("The project folder was not deleted:\n{}\n\n{e}\n\n\"{name}\" stays in the list.", project.path),
+            ));
+            return;
+        }
+        self.notifier.log(format!("Moved to the Recycle Bin: {}", project.path));
+        // The row may have moved, or be gone already, while the folder was being deleted
+        let Some(index) = self.projects.iter().position(|p| p.id == project.id && p.path == project.path) else {
+            return;
+        };
+        self.projects.remove(index);
+        // Open dialogs hold an index into the list
+        self.delete_confirm.take_if(|d| d.index == index);
+        self.run_dialog.take_if(|d| d.index == index);
+        self.project_dialog.take_if(|d| d.index == Some(index));
+        self.diff_dialog.take_if(|d| d.project.path == project.path);
+        let held = [
+            self.delete_confirm.as_mut().map(|d| &mut d.index),
+            self.run_dialog.as_mut().map(|d| &mut d.index),
+            self.project_dialog.as_mut().and_then(|d| d.index.as_mut()),
+        ];
+        for i in held.into_iter().flatten().filter(|i| **i > index) {
+            *i -= 1;
+        }
+        self.save_projects();
+        self.notifier.log(format!("Deleted project: {name}"));
     }
 
     fn restore_project(&mut self, index: usize) {
@@ -2978,10 +3076,16 @@ impl AspmApp {
     }
 
     fn delete_confirm_dialog_view(&self, context: &ViewContext<Self>, open: bool) -> View {
-        let Some(index) = self.delete_confirm.filter(|&i| i < self.projects.len()) else {
+        let Some(d) = self.delete_confirm.as_ref().filter(|d| d.index < self.projects.len()) else {
             return ContentDialog::new().is_open(false).into();
         };
-        let name = util::format_name_from_path(&self.projects[index].path);
+        let path = &self.projects[d.index].path;
+        let name = util::format_name_from_path(path);
+        let note = match &d.blocked {
+            Some(reason) => format!("The folder on disk can't be deleted from here. {reason}"),
+            None if d.delete_folder => format!("This folder and everything in it moves to the Recycle Bin:\n{path}"),
+            None => format!("The project folder on disk is not touched:\n{path}"),
+        };
         ContentDialog::new()
             .is_open(open)
             .title("Confirm")
@@ -2992,8 +3096,14 @@ impl AspmApp {
                 TextBlock::new()
                     .text(format!("Delete \"{name}\" from the list?"))
                     .text_wrapping(TextWrapping::Wrap),
+                CheckBox::new()
+                    .is_checked(d.delete_folder)
+                    .is_enabled(d.blocked.is_none())
+                    .on_is_checked_changed(context.callback(Msg::DeleteFolderToggled))
+                    .content("Also delete folder on disk"),
                 TextBlock::new()
-                    .text("The project folder on disk is not touched.")
+                    .text(note)
+                    .text_wrapping(TextWrapping::Wrap)
                     .font_size(12.0)
                     .foreground(self.muted_color()),
             )))
