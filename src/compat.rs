@@ -29,6 +29,7 @@ pub const APP_FEATURES: &[&str] = &[
     "openidea",    // 2.13.0: the "openidea" client, its binary frames, long messages in parts
     "merge_tool",  // 2.9.0: diff payload "merge" (3 sides per conflict), abort_merge, use_local, use_remote
     "manifest_diff", // 2.14.0: push/sync prompts carry "manifest" (both appsscript.json texts), answer "use_remote"
+    "version_diff", // 2.19.0: script_versions, compare_versions (two versions of any script, such as a library)
 ];
 
 /// Oldest WebStorm plugin that offers every app feature (Pull, Diff, the 3-way merge tool...).

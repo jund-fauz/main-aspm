@@ -130,4 +130,5 @@ Rilis publik berikutnya (`PUBLIC_VERSION`): app 2.8.0, plugin 1.7.1, ekstensi 1.
 | Klien OpenIDEA (`openidea`) | 2.13.0 | OpenIDEA 0.2.0 | – |
 | Beda isi `appsscript.json` di prompt Push, jawaban `use_remote` (`manifest_diff`) | 2.14.0 | 1.13.0 | – |
 | Banner konflik di atas file (Resolve / Use Local / Use Google / Abort), hanya plugin | 2.9.0 (`merge_tool`) | 1.11.0 | – |
+| Bandingkan dua versi script atau library (`version_diff`: `script_versions`, `compare_versions`) | 2.19.0 (publik 2.8.0) | OpenIDEA 0.7.0; belum di WebStorm | – |
 | Satu folder terdaftar dua kali: plugin mendahulukan entri aktif, app memberi peringatan (berdiri sendiri, tanpa syarat minimum) | 2.18.0 | 1.14.1, OpenIDEA 0.6.1 | – |

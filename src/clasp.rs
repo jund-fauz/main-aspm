@@ -226,16 +226,29 @@ pub struct Versions {
     pub descriptions: HashMap<String, String>,
 }
 
+/// The versions of a script; only "latest" when clasp can't list them.
 pub fn versions(script_id: &str) -> Versions {
+    try_versions(script_id).unwrap_or_else(|_| parse_versions(""))
+}
+
+/// Like [`versions`], but tells why clasp can't list them (no access, not logged in).
+pub fn try_versions(script_id: &str) -> Result<Versions, String> {
+    let out = run(&format!("clasp versions \"{script_id}\""), None).map_err(|e| e.to_string())?;
+    if !out.success {
+        let text = clean_text(&format!("{}\n{}", out.stdout, out.stderr));
+        return Err(if text.is_empty() { "clasp versions failed".into() } else { format!("clasp versions failed: {text}") });
+    }
+    Ok(parse_versions(&out.stdout))
+}
+
+fn parse_versions(stdout: &str) -> Versions {
     let mut descriptions = HashMap::from([("latest".to_string(), "Latest version from Google Apps Script".to_string())]);
     let mut numbers: Vec<u64> = Vec::new();
-    if let Ok(out) = run(&format!("clasp versions \"{script_id}\""), None) {
-        let re = Regex::new(r"(?m)^(\d+)\s+-\s+(.*?)\r?$").unwrap();
-        for cap in re.captures_iter(&out.stdout) {
-            if let Ok(n) = cap[1].parse() {
-                numbers.push(n);
-                descriptions.insert(cap[1].to_string(), cap[2].to_string());
-            }
+    let re = Regex::new(r"(?m)^(\d+)\s+-\s+(.*?)\r?$").unwrap();
+    for cap in re.captures_iter(stdout) {
+        if let Ok(n) = cap[1].parse() {
+            numbers.push(n);
+            descriptions.insert(cap[1].to_string(), cap[2].to_string());
         }
     }
     numbers.sort_unstable_by(|a, b| b.cmp(a));
@@ -247,7 +260,15 @@ pub fn versions(script_id: &str) -> Versions {
 
 #[cfg(test)]
 mod tests {
-    use super::PushPrompt;
+    use super::{PushPrompt, parse_versions};
+
+    #[test]
+    fn versions_are_listed_newest_first() {
+        let v = parse_versions("Found 2 versions.\r\n3 - first\r\n10 - STOK - 300\r\n");
+        assert_eq!(v.list, ["latest", "10", "3"]);
+        assert_eq!(v.descriptions["10"], "STOK - 300");
+        assert_eq!(parse_versions("No deployed versions of script.").list, ["latest"]);
+    }
 
     #[test]
     fn detects_push_prompts() {

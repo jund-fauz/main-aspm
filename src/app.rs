@@ -88,6 +88,8 @@ pub(crate) enum AppEvent {
     SyncPrompt(SyncPrompt),
     DiffLoaded { generation: u64, result: Result<DiffReport, String> },
     PeerDiff { peer_id: u64, req_id: String, result: Result<DiffReport, String> },
+    /// The answer to a peer's command that ran in a thread
+    PeerAnswer { peer_id: u64, payload: Value },
     /// The outcome of a sync operation, shown in the Diff dialog when it is open for the project
     SyncNotice { path: String, title: String, text: String, from_peer: bool },
     /// A run whose push didn't happen (conflicts, skipped or cancelled): runs the code already on Google
@@ -1255,6 +1257,7 @@ impl AspmApp {
             AppEvent::PeerDiff { peer_id, req_id, result } => {
                 self.send_peer(peer_id, &diff_payload(&req_id, &result));
             }
+            AppEvent::PeerAnswer { peer_id, payload } => self.send_peer(peer_id, &payload),
             AppEvent::SyncNotice { path, title, text, from_peer } => {
                 if let Some(bridge) = &self.bridge {
                     let name = util::format_name_from_path(&path);
@@ -1448,6 +1451,32 @@ impl AspmApp {
                 thread::spawn(move || {
                     let result = build_diff_report(&project);
                     n.send(AppEvent::PeerDiff { peer_id, req_id, result });
+                });
+            }
+            // Any script the user can view, such as a library: it needn't be in the list
+            "script_versions" | "compare_versions" => {
+                let text = |key: &str| msg[key].as_str().unwrap_or("").trim().to_string();
+                let (script, from, to) = (text("script"), text("from"), text("to"));
+                if !util::looks_like_script_id(&script) {
+                    reply(self, false, Some("This isn't a valid Script ID."));
+                    return;
+                }
+                let compare = cmd == "compare_versions";
+                if compare && !(is_version(&from) && is_version(&to)) {
+                    reply(self, false, Some("Choose two versions."));
+                    return;
+                }
+                let n = self.notifier.clone();
+                thread::spawn(move || {
+                    let payload = if compare {
+                        // One after the other: both may refresh clasp's login
+                        let trees = sync::fetch_remote(&script, &from)
+                            .and_then(|from| Ok((from.tree, sync::fetch_remote(&script, &to)?.tree)));
+                        version_diff_payload(&req_id, trees)
+                    } else {
+                        versions_payload(&req_id, clasp::try_versions(&script))
+                    };
+                    n.send(AppEvent::PeerAnswer { peer_id, payload });
                 });
             }
             "merge" | "stash" | "stash_pop" | "stash_drop" | "discard" | "abort_merge" | "use_local" | "use_remote" => {
@@ -5246,6 +5275,39 @@ fn diff_payload(req_id: &str, result: &Result<DiffReport, String>) -> Value {
     }
 }
 
+/// "latest" or a version number. It becomes part of a clasp command, so nothing else may pass.
+fn is_version(version: &str) -> bool {
+    version == "latest" || (!version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn versions_payload(req_id: &str, result: Result<clasp::Versions, String>) -> Value {
+    match result {
+        Ok(v) => json!({"type": "script_versions", "reqId": req_id, "versions": v.list, "descriptions": v.descriptions}),
+        Err(e) => json!({"type": "script_versions", "reqId": req_id, "error": e}),
+    }
+}
+
+/// What changed between two versions of a script, given as (from, to).
+fn version_diff_payload(req_id: &str, trees: Result<(sync::Tree, sync::Tree), String>) -> Value {
+    match trees {
+        Ok((from, to)) => json!({
+            "type": "version_diff",
+            "reqId": req_id,
+            "files": sync::compare(None, &to, &from).iter().map(|f| json!({
+                "path": f.path,
+                "change": match (&f.remote_text, &f.local_text) {
+                    (None, _) => "added",
+                    (_, None) => "deleted",
+                    _ => "modified",
+                },
+                "fromText": f.remote_text,
+                "toText": f.local_text,
+            })).collect::<Vec<_>>(),
+        }),
+        Err(e) => json!({"type": "version_diff", "reqId": req_id, "error": e}),
+    }
+}
+
 const NO_BASE_ERROR: &str = "ASPM doesn't know yet what the files looked like at your last sync. \
     Pull (or Push) once with this version of ASPM; after that Merge, Stash and Discard work.";
 
@@ -5534,6 +5596,39 @@ mod tests {
         assert_eq!(add_preserved_entry(&base, "   ").unwrap(), base);
         assert_eq!(add_preserved_entry(&base, r".\.IDEA/").unwrap(), base);
         assert_eq!(add_preserved_entry(&base, r".\.clasp.json"), Err(CLASP_JSON_ERROR.into()));
+    }
+
+    #[test]
+    fn version_diff_tells_what_the_newer_version_changed() {
+        let tree = |files: &[(&str, &str)]| files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
+        let from = tree(&[("A.js", "1"), ("Gone.js", "x"), ("Same.js", "s")]);
+        let to = tree(&[("A.js", "2"), ("New.js", "n"), ("Same.js", "s\n")]);
+        let v = version_diff_payload("r", Ok((from, to)));
+        assert_eq!(v["files"], json!([
+            {"path": "A.js", "change": "modified", "fromText": "1", "toText": "2"},
+            {"path": "Gone.js", "change": "deleted", "fromText": "x", "toText": null},
+            {"path": "New.js", "change": "added", "fromText": null, "toText": "n"},
+        ]));
+        assert_eq!(version_diff_payload("r", Err("no access".into()))["error"], "no access");
+        assert!(is_version("latest") && is_version("60"));
+        assert!(!is_version("") && !is_version("6 & calc") && !is_version("-P"));
+    }
+
+    /// Real clasp: needs `clasp login` and ASPM_TEST_LIBRARY, a script with versions.
+    /// cargo test live_versions -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_versions() {
+        let id = std::env::var("ASPM_TEST_LIBRARY").expect("ASPM_TEST_LIBRARY");
+        let versions = clasp::try_versions(&id).expect("versions");
+        let [to, from] = [&versions.list[1], &versions.list[2]];
+        let trees = sync::fetch_remote(&id, from).and_then(|f| Ok((f.tree, sync::fetch_remote(&id, to)?.tree)));
+        let v = version_diff_payload("r", trees);
+        assert!(v["error"].is_null(), "{}", v["error"]);
+        for f in v["files"].as_array().unwrap() {
+            println!("{from} -> {to}: {} {}", f["path"], f["change"]);
+        }
+        assert!(clasp::try_versions(&"a".repeat(57)).is_err());
     }
 
     #[test]
